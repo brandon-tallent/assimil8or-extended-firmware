@@ -10,6 +10,7 @@ void midi_handle_pitch_bend(void *, const u8 *);
 void stock_cv_transmit(void *);
 void stock_program_transmit(void *, u32);
 
+enum { NOTE_OFF = 8, NOTE_ON, CONTROL_CHANGE = 11 }; /* status nibbles */
 volatile u32 patch_midi_clock_ticks;
 static u8 rx_frame[64];
 static u32 rx_size, rx_active, rx_discard, rx_ready, rx_skip;
@@ -35,6 +36,7 @@ static void channel_byte(u8 *rx, u8 byte)
         else if (rx[MIDI_RX_CHANNEL_MODE] == MIDI_MODE_UNI &&
                  (byte & MIDI_CHANNEL_MASK) != rx[MIDI_RX_BASIC_CHANNEL])
             message[0] = MIDI_RX_FILTERED_STATUS;
+        if (patch_status_hook) message[0] = patch_status_hook(rx, byte, message[0]);
         return;
     }
     /* Data with no channel status: before the first status, or under a
@@ -47,10 +49,14 @@ static void channel_byte(u8 *rx, u8 byte)
     void *setup = *(void **)(rx + MIDI_RX_ACTIVE_SETUP_POINTER);
     /* An update ignores playback. */
     if (update_active()) { *count = 1; return; }
-    switch (message[0] >> MIDI_STATUS_NIBBLE_SHIFT) {
-    case 8: midi_handle_note_off(setup, message); break;
-    case 9: midi_handle_note_on(setup, message); break;
-    case 11: midi_handle_control_change(setup, message); break;
+    u32 kind = message[0] >> MIDI_STATUS_NIBBLE_SHIFT;
+    if ((kind == NOTE_OFF || kind == NOTE_ON || kind == CONTROL_CHANGE) && patch_note_hook && patch_note_hook(message)) {
+        *count = 1; return;
+    }
+    switch (kind) {
+    case NOTE_OFF: midi_handle_note_off(setup, message); break;
+    case NOTE_ON: midi_handle_note_on(setup, message); break;
+    case CONTROL_CHANGE: midi_handle_control_change(setup, message); break;
     case 12: midi_handle_program_change(setup, message); break;
     case 13: midi_handle_channel_pressure(setup, message); break;
     case 14: midi_handle_pitch_bend(setup, message); break;
@@ -65,10 +71,10 @@ static u32 channel_data_bytes(u8 *rx, u8 status)
         [(status >> MIDI_STATUS_NIBBLE_SHIFT) - MIDI_STATUS_NIBBLE_FIRST] - 1u;
 }
 
-void patch_rx_poll(void *receiver)
+static void rx_service(void *receiver)
 {
-    /* One completed frame is held until the immediately following panel
-     * hook consumes it. A bounded raw-byte budget includes rejected data. */
+    /* One completed frame is held until the next panel hook consumes it. A
+     * bounded raw-byte budget includes rejected data. */
     for (u32 budget = 0; budget < 32 && !rx_ready; ++budget) {
         int incoming = uart0_read_byte_nonblocking();
         if (incoming < 0) break;
@@ -105,6 +111,32 @@ void patch_rx_poll(void *receiver)
             if (!rx_discard) rx_frame[rx_size++] = byte;
         } else channel_byte(receiver, byte);
     }
+}
+
+void patch_rx_poll(void *receiver) { rx_service(receiver); }
+
+/* UART0's receive interrupt runs the receiver at the panel task's priority,
+ * so a message plays as its last byte arrives, not at the next panel tick.
+ * Same priority: it never interrupts the panel task, nor the panel task it. */
+static u32 rx_irq_masked;
+#define UART0_MIR(reg) REG32(INTC_BASE + (reg) + (IRQ_UART0 / INTC_LINES_PER_BANK) * INTC_MIR_BANK_STRIDE)
+
+static void uart0_rx_irq(void)
+{
+    u32 context = REG32(TASK_EXEC_CONTEXT);
+    REG32(TASK_EXEC_CONTEXT) = TASK_EXEC_DMTIMER2;
+    rx_service((void *)MIDI_RX);
+    /* A finished SysEx frame waits for the panel hook with the line masked. */
+    if (rx_ready) { UART0_MIR(INTC_MIR_SET0) = 1u << (IRQ_UART0 % INTC_LINES_PER_BANK); rx_irq_masked = 1; }
+    REG32(TASK_EXEC_CONTEXT) = context;
+}
+
+static void uart0_rx_irq_install(void)
+{
+    irq_handler_table_set(IRQ_UART0, uart0_rx_irq);
+    intc_configure_irq_priority_route(IRQ_UART0, IRQ_PANEL_PRIORITY, INTC_ROUTE_IRQ);
+    REG32(UART0_BASE + UART_IER) = UART_IER_RHR;
+    intc_unmask_irq(IRQ_UART0);
 }
 
 int sysex_send(u32 command, u32 sequence, const u8 *payload, u32 bytes)
@@ -170,9 +202,10 @@ reject:
 
 void sysex_panel_service(void)
 {
-    if (!counters.panel_polls) trace_stage(TRACE_STAGE_FIRST_PANEL_SERVICE);
+    if (!counters.panel_polls) { trace_stage(TRACE_STAGE_FIRST_PANEL_SERVICE); uart0_rx_irq_install(); }
     counters.panel_polls++;
     if (rx_ready) { dispatch_frame(); rx_ready = 0; }
+    if (rx_irq_masked) { rx_irq_masked = 0; intc_unmask_irq(IRQ_UART0); }
     commands_panel_tick();
     status_panel_tick();
     record_panel_tick();

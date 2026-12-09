@@ -1,24 +1,9 @@
 #include "patch.h"
 #include "eq.h"
 
-void *memcpy(void *to, const void *from, size_t bytes)
-{
-    u8 *d = to; const u8 *s = from;
-    while (bytes--) *d++ = *s++;
-    return to;
-}
-void *memset(void *to, int value, size_t bytes)
-{
-    u8 *d = to;
-    while (bytes--) *d++ = (u8)value;
-    return to;
-}
-int memcmp(const void *a, const void *b, size_t bytes)
-{
-    const u8 *x = a, *y = b;
-    while (bytes--) { if (*x != *y) return *x - *y; ++x; ++y; }
-    return 0;
-}
+/* The tick at which the panel task next estimates free sample memory (entry.S). */
+u32 patch_pressure_next;
+
 u32 crc32_update(u32 crc, const void *data, u32 bytes)
 {
     const u8 *p = data;
@@ -44,6 +29,7 @@ const u8 patch_version[PATCH_VERSION_BYTES] = {
 const char patch_version_text[] = "Tallent Edition Rev v" VERSION_NUMBER(PATCH_VERSION_MAJOR) "." VERSION_NUMBER(PATCH_VERSION_MINOR)
     "." VERSION_NUMBER(PATCH_VERSION_PATCH);
 struct counters counters;
+u32 patch_render_cycles_total, patch_render_cycles_peak;
 u32 boot_mode, boot_trial_failed;
 u32 foreground_storage_reads;
 static u32 last_render_start, render_seen;
@@ -72,6 +58,8 @@ void patch_render_stats(u32 start, u32 end)
     u32 cycles = end - start;
     counters.render_calls++;
     counters.render_cycles_last = cycles;
+    patch_render_cycles_total += cycles;
+    if (cycles > patch_render_cycles_peak) patch_render_cycles_peak = cycles;
     if (cycles < counters.render_cycles_min) counters.render_cycles_min = cycles;
     if (cycles > counters.render_cycles_max) counters.render_cycles_max = cycles;
     if (render_seen) {
@@ -150,6 +138,23 @@ void patch_foreground_pass(void)
     extension_foreground_poll();
     counters.foreground_polls++;
     if (boot_mode == BOOT_TRIAL) watchdog_kick();
+}
+
+/* The screen is drawn from the DMTIMER3 interrupt, below audio. Under heavy
+ * audio load a redraw can outlast its 30-tick period, and stock then redraws
+ * back to back to catch up, so the main loop never runs again. A tick runs
+ * only after the main loop has moved on (a pass, or a read inside a long
+ * load), or after DISPLAY_YIELD_LIMIT_TICKS; missed redraws are dropped. */
+u32 display_tick_allowed(void)
+{
+    static u32 seen, last;
+    u32 progress = counters.foreground_polls + foreground_storage_reads, now = REG32(TICKS);
+    if (progress == seen && now - last < DISPLAY_YIELD_LIMIT_TICKS) return 0;
+    seen = progress; last = now;
+    volatile unsigned long long *deadline = (volatile unsigned long long *)(CDISPLAY_TASK_OBJECT + PERIODIC_TASK_DEADLINE);
+    unsigned long long ticks = *(volatile unsigned long long *)TICKS;
+    if (*deadline + CDISPLAY_TASK_PERIOD_TICKS < ticks) *deadline = ticks;
+    return 1;
 }
 
 void patch_storage_progress(u32 result)

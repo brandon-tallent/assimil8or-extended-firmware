@@ -91,6 +91,18 @@ enum { EXTENSION_UNTRIED, EXTENSION_LOADED, EXTENSION_MISSING, EXTENSION_INVALID
 #define AUDIO_CHANNELS            8u
 #define AUDIO_STEP_SHIFT          25u
 extern void (*volatile patch_grain_hook)(s32 *mix, const s32 *steps);
+/* Poly's voice pool (ext/voices.c). The voice hook runs after the channel
+ * EQ and leaves in patch_voice_sum what to add to each channel there,
+ * before the update fade and the compressor. The note hook sees
+ * Note On, Note Off and Control Change before the stock handlers; nonzero
+ * takes the message from them. */
+extern void (*volatile patch_voice_hook)(s32 *sum);
+extern int (*volatile patch_note_hook)(const u8 *message);
+/* Key notes (ext/key_notes.c). The status hook sees each channel status
+ * byte with the status the receiver keeps for it (the Omni and Uni rules
+ * applied) and returns the status to keep. */
+extern u8 (*volatile patch_status_hook)(const u8 *receiver, u8 status, u8 kept);
+extern s32 patch_voice_sum[AUDIO_CHANNELS];
 /* Mix effects (ext/mix_fx.c). The channel hook gets the eight Q31 channel
  * samples after the EQ, before the direct outputs and the mix, to replace.
  * The mix hook gets patch_mix_frame: the stereo mix (left, right) as the
@@ -106,6 +118,25 @@ extern s32 patch_fader_out[AUDIO_CHANNELS];
  * (from 0), as they happen: the extension moves the extras with them. */
 extern void (*volatile patch_record_copied)(void *to, const void *from, u32 bytes);
 extern s32 patch_grain_steps[AUDIO_CHANNELS], patch_grain_mix[AUDIO_CHANNELS];
+/* Playback direction (grain.S, ext/direction.c). The hook runs each frame
+ * before the playheads advance. patch_frame_gates holds the frame's gate
+ * bytes: byte 0 a clear bit for each channel whose gate rose, byte 1 a set
+ * bit for each channel looping now, byte 2 each voice playing. The wrap
+ * stage leaves each channel's live loop lengths, then live loop ends, in
+ * 1/32 frames in patch_loop_window. */
+extern void (*volatile patch_direction_hook)(void);
+extern u8 patch_frame_gates[8];
+extern u32 patch_loop_window[2 * AUDIO_CHANNELS];
+/* Panel and display hooks (grain.S). patch_label_hook may replace the text
+ * of the Bits page's Reverse value and popup, or the Envelope page's Loop
+ * Mode value and popup (kind PATCH_LABEL_*; title: the popup's). The
+ * waveform hook gets the Sample and Loop pages' waveform widget's stack
+ * arguments. patch_led_ping_pong lights Loop LED 2. */
+enum { PATCH_LABEL_REVERSE, PATCH_LABEL_REVERSE_POPUP, PATCH_LABEL_LOOP, PATCH_LABEL_LOOP_POPUP };
+enum { WAVEFORM_ARGUMENT_SAMPLE = 0, WAVEFORM_ARGUMENT_POSITION = 10 };
+extern const char *(*volatile patch_label_hook)(u32 kind, const char *text, const char *title);
+extern void (*volatile patch_waveform_hook)(u32 *arguments);
+extern u8 patch_led_ping_pong;
 /* Grain settings, one set per channel: the fields in wire order, and a CV
  * route for eight of them. They belong to the preset (preset_extras.c) and
  * live in the overlay, so presets keep them even when the extension is not
@@ -160,6 +191,8 @@ struct handoff {
 #define UART_LSR                  0x14u
 #define UART_LSR_TX_EMPTY         0x40u
 #define UART_TX_FIFO_LVL          0x68u
+#define UART_IER                  0x04u /* operational mode */
+#define UART_IER_RHR              0x01u
 #define UART_FIFO_DEPTH           64u
 
 #define PRM_DEVICE_BASE           0x44e00f00u
@@ -226,15 +259,28 @@ struct handoff {
 #define OLED_PIXEL_WHITE          0xffffu
 #define OLED_PIXEL_BLACK          0x0000u
 #define CDISPLAY_TASK_OBJECT      0x800b1e58u
+#define PERIODIC_TASK_DEADLINE    0x18u       /* u64 SYSTEM_MONOTONIC_TICKS the task runs at */
+#define CDISPLAY_TASK_PERIOD_TICKS 30u
+#define DISPLAY_YIELD_LIMIT_TICKS 100u        /* the screen waits at most this long for a main-loop pass */
 #define UI_PAGE_RENDER_PREVIOUS_PAGE 0x38u
+/* CDisplayTask frame snapshots: the previous frame at 0x30, the current at 0x6c. */
+#define DISPLAY_TASK_PREVIOUS_SCREEN_STATE 0x34u
+#define DISPLAY_TASK_SCREEN_STATE 0x70u
+#define DISPLAY_TASK_PAGE         0x74u
+#define UI_STATE_UTILITIES        0x3ecu      /* the Utilities list, not one of its screens */
+/* Called after each stock pass of the Utilities pages with the display task (prefs.c). */
+extern void (*volatile patch_utilities_hook)(u32 *task);
 #define BYTE_MASK                 0xffu
 #define RGB565_RED_SHIFT          11u
 #define RGB565_GREEN_SHIFT        5u
 #define RGB565_GREEN_MASK         0x3fu
 #define RGB565_BLUE_MASK          0x1fu
-#define LUMA_RED_WEIGHT           10u /* 0.299 per 1/31 */
+#define LUMA_RED_WEIGHT           5u  /* 0.299 per 1/63 */
 #define LUMA_GREEN_WEIGHT         10u /* 0.587 per 1/63 */
-#define LUMA_BLUE_WEIGHT          4u  /* 0.114 per 1/31 */
+#define LUMA_BLUE_WEIGHT          2u  /* 0.114 per 1/63 */
+#define LUMA_WHITE                (63u * (LUMA_RED_WEIGHT + LUMA_GREEN_WEIGHT + LUMA_BLUE_WEIGHT))
+#define PANEL_LUMA_MAX            (LUMA_WHITE * 3u / 4u) /* brighter is a highlight */
+#define PANEL_SATURATION_MAX      12u /* component spread, 0-63; more is a color */
 enum display_mode { DISPLAY_MODE_STOCK, DISPLAY_MODE_TEXT_WHITE, DISPLAY_MODE_ALL_WHITE };
 
 /* Front panel: 28 button records. The encoder position is a four-bit count
@@ -317,6 +363,13 @@ enum display_mode { DISPLAY_MODE_STOCK, DISPLAY_MODE_TEXT_WHITE, DISPLAY_MODE_AL
 #define INTC_MIR_SET0             0x8cu
 #define INTC_MIR_BANK_STRIDE      0x20u
 #define INTC_MIR_BANKS            4u
+#define INTC_LINES_PER_BANK       32u
+#define INTC_ROUTE_IRQ            0u
+#define IRQ_UART0                 72u
+#define IRQ_PANEL_PRIORITY        2u /* DMTIMER2: the panel task */
+void irq_handler_table_set(u32 irq, void (*handler)(void));
+void intc_configure_irq_priority_route(u32 irq, u32 priority, u32 route);
+void intc_unmask_irq(u32 irq);
 
 /* Stock memory map. */
 #define DDR_BASE                  0x80000000u
@@ -404,6 +457,9 @@ struct counters {
     u32 last_job_result;
 };
 extern struct counters counters;
+/* Renderer cycles summed over every frame (wraps), and the largest since a
+ * reader last cleared it. Outside struct counters: not on the wire. */
+extern u32 patch_render_cycles_total, patch_render_cycles_peak;
 _Static_assert(sizeof(struct patch_identity) == 24, "identity wire layout");
 _Static_assert(sizeof(struct counters) == 124, "diagnostics wire layout");
 
@@ -411,6 +467,7 @@ _Static_assert(sizeof(struct counters) == 124, "diagnostics wire layout");
 #define TICKS                     0x80240ce8u /* SYSTEM_MONOTONIC_TICKS, ~1.04 ms */
 #define TASK_EXEC_CONTEXT         0x80096c28u
 #define TASK_EXEC_FOREGROUND      1u
+#define TASK_EXEC_DMTIMER2        3u
 #define TASK_EXEC_STARTED         0x80240ce0u
 
 /* MIDI bytes and the stock receiver/manager layout. */
@@ -465,6 +522,7 @@ enum command {
     CMD_BLOCK_END, CMD_INSTALL_COMMIT, CMD_INSTALL_ABORT,
     CMD_PROMOTE, CMD_RESTORE, CMD_REBOOT, CMD_INSTALL_DIRECT,
     CMD_SAMPLE_BEGIN = 32, CMD_SAMPLE_DATA, CMD_SAMPLE_COMMIT, CMD_SAMPLE_ABORT,
+    CMD_SAMPLE_SERVICE, /* the extension's sample service (ext/sample_service.c) */
     CMD_RECORD_ARM = 40, CMD_RECORD_START, CMD_RECORD_STOP, CMD_RECORD_CANCEL, CMD_RECORD_STATUS,
     CMD_EQ_AUTOMATE,
     /* 30h and 31h replies would collide with the stream events. */
@@ -485,6 +543,7 @@ void patch_foreground_pass(void);
 void patch_storage_progress(u32 result);
 u32 patch_folder_load(const char *folder, u32 *loaded, void *progress);
 extern u32 foreground_storage_reads;
+u32 display_tick_allowed(void);
 void patch_render_stats(u32 start, u32 end);
 void patch_cv_transmit(void *manager);
 void patch_program_transmit(void *manager, u32 preset);

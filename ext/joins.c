@@ -181,17 +181,16 @@ static void plan_fill(struct lock *l, const struct lock *s, const struct lock_zo
     publish(l, s->serial, PLAN_FILL, at * per, law_of(best_r));
 }
 
-/* The channel's next join, once it is near enough. */
-void joins_plan(u32 channel, const struct lock_table *t)
+/* A lock's next join, once it is near enough: `zones` are its channel's,
+ * `step` its voice's. */
+void joins_plan(struct lock *l, const struct lock_zone *zones, s32 step, u32 pair)
 {
-    struct lock *l = &timelock_locks[channel];
     u32 serial = l->serial;
     if (!l->engaged || (l->plan.key == serial && l->plan.kind != PLAN_NONE)) return;
     struct lock s;
     memcpy(&s, l, sizeof(s));
     if (l->serial != serial || !s.engaged) return; /* an event came while copying */
-    const struct lock_zone *z = &t->zone[channel][s.zone];
-    s32 step = patch_grain_steps[channel];
+    const struct lock_zone *z = &zones[s.zone];
     if (!z->count || step <= 0 || !z->base) return;
     s64 per = (s64)step << (32u - AUDIO_STEP_SHIFT), base = (s64)z->base << (32u - AUDIO_STEP_SHIFT);
     s64 to_onset = s.b_hit && s.onset_at != ONSET_NONE ? (s.onset_at - s.timeline) / base : HORIZON_FRAMES + 1;
@@ -201,7 +200,6 @@ void joins_plan(u32 channel, const struct lock_table *t)
     if (ahead > (s64)HORIZON_FRAMES) return;
     if (ahead < (s64)LEAD_FRAMES) { ++joins_late; return; }
     s64 now = s.expect + s.lap + ahead * per; /* where the voice will be */
-    u32 pair = t->pair[channel];
     if (onset) plan_onset(l, &s, z, pair, now, per);
     else plan_fill(l, &s, z, pair, now, s.timeline + ahead * base, per);
 }

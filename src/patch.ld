@@ -18,9 +18,6 @@ SECTIONS
         . = ALIGN(8);
         patch_storage_end = .;
     }
-    /* Blocks the patcher places between copied stock ranges (convolution.S);
-     * tools/make_patch.py reads them from here. */
-    .splice.preload 0 : { KEEP(*(.splice.preload)) }
     /DISCARD/ : { *(.comment) *(.ARM.attributes) *(.ARM.exidx*) *(.ARM.extab*) }
 }
 ASSERT(ADDR(.patch) == 0x8006e4f8, "patch marker moved")

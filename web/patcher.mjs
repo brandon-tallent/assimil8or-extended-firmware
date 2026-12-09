@@ -5,6 +5,7 @@ const WORD_BYTES = 4;
 const BUILD_ID_BYTES = 8;
 const MAX_APP_BYTES = 4000000;
 const EXTENSION_MAGIC = 'SQA8EXT1';
+const PATCH_FORMAT = 2;  // the .a8patch fields decodePatch checks
 // ARM branches a hook may be, with a 24-bit word offset.
 const BRANCH_OPCODES = {b: 0xea, bl: 0xeb, beq: 0x0a};
 const BRANCH_PIPELINE_BYTES = 8;
@@ -83,13 +84,12 @@ function branchTarget(address, word, instruction) {
   return address + BRANCH_PIPELINE_BYTES + offset * WORD_BYTES;
 }
 
-// Check a patch against the layout: it may only fill the overlay region,
-// replace the listed instructions with branches into it, and copy the listed
-// stock ranges.
+// Check a patch against the layout: it may only fill the overlay region and
+// replace the listed instructions with branches into it.
 export function decodePatch(bundle) {
   require(fields(bundle, 'patch,layout'), 'Invalid patch bundle.');
   const {patch, layout} = bundle;
-  require(fields(patch, 'format,base_sha256,overlay,hooks,splices,extension', 'result') && patch.format === 1 &&
+  require(fields(patch, 'format,base_sha256,overlay,hooks,extension', 'result') && patch.format === PATCH_FORMAT &&
     patch.base_sha256 === layout.firmware.app_sha256, 'Unsupported patch.');
   const start = number(layout.overlay.start), end = number(layout.overlay.end);
   const overlay = fromHex(patch.overlay);
@@ -108,29 +108,6 @@ export function decodePatch(bundle) {
     hooks.set(address, word);
   }
 
-  require(Array.isArray(patch.splices) && patch.splices.length === layout.splices.length, 'Invalid patch splice count.');
-  const splices = patch.splices.map((splice, index) => {
-    const allowed = layout.splices[index].parts;
-    require(fields(splice, 'address,parts') && Array.isArray(splice.parts) && splice.parts.length === allowed.length,
-      'Patch splice differs from the layout.');
-    const address = number(splice.address);
-    let size = 0;
-    const parts = splice.parts.map((part, n) => {
-      if ('stock' in allowed[n]) {
-        require(fields(part, 'stock') && JSON.stringify(part.stock) === JSON.stringify(allowed[n].stock),
-          'Patch splice copies an unlisted range.');
-        size += number(part.stock[1]);
-        return {stock: number(part.stock[0]), bytes: number(part.stock[1])};
-      }
-      require(fields(part, 'data'), 'Invalid patch splice part.');
-      const data = fromHex(part.data);
-      size += data.length;
-      return {data};
-    });
-    require(address >= start && address + size <= start + overlay.length, 'Patch splice escapes the overlay.');
-    return {address, parts};
-  });
-
   require(fields(patch.extension, 'image'), 'Invalid patch extension.');
   const extension = fromHex(patch.extension.image);
   const header = layout.extension;
@@ -141,7 +118,7 @@ export function decodePatch(bundle) {
     extension.length + view.getUint32(header.file_bytes_offset + WORD_BYTES, true) <= header.max_bytes,
     'Patch extension exceeds its reserved range.');
   require(patch.result === undefined || fields(patch.result, 'build_id,app_sha256,extension_sha256'), 'Invalid patch result.');
-  return {overlay, hooks, splices, extension, result: patch.result};
+  return {overlay, hooks, extension, result: patch.result};
 }
 
 // Returns the patched `app`, its extension image and the build ID.
@@ -157,14 +134,6 @@ export async function patchFirmware(file, bundle) {
   for (const [address, word] of patch.hooks) image.set(word, address - base);
   image.fill(0, start - base, end - base);
   image.set(patch.overlay, start - base);
-  for (const {address, parts} of patch.splices) {
-    let at = address - base;
-    for (const part of parts) {
-      const chunk = part.data ?? stock.subarray(part.stock - base, part.stock - base + part.bytes);
-      image.set(chunk, at);
-      at += chunk.length;
-    }
-  }
   // The identity record: the build ID is the image's hash with the record's
   // ID and CRC zero, and the CRC covers the image with only itself zero.
   const payload = image.subarray(APP_HEADER_BYTES);

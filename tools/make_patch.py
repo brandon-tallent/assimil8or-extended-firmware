@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eq_coefficients
-from patcher import BRANCH_OFFSET_BITS, BRANCH_OPCODES, BRANCH_PIPELINE_BYTES, WORD_BYTES, decode_patch, number
+from patcher import BRANCH_OFFSET_BITS, BRANCH_OPCODES, BRANCH_PIPELINE_BYTES, PATCH_FORMAT, WORD_BYTES, decode_patch, number
 
 # The release this tree builds: MAJOR.MINOR.PATCH, with -dev between releases.
 VERSION_FILE = ROOT / "VERSION"
@@ -39,13 +40,17 @@ def version_flags() -> list[str]:
             f"-DPATCH_VERSION_PATCH={patch}", f"-DPATCH_VERSION_DEV={int(dev)}"]
 
 
+def option_flags() -> list[str]:
+    """Build options from the environment: A8_KEY_NOTES=1 builds Poly's Key mode."""
+    return [f"-DKEY_NOTES={int(os.environ.get('A8_KEY_NOTES', '0') == '1')}"]
+
+
 # Sources that use the VFP in the foreground; everything else must leave it alone.
 # NEON sources also use NEON, built for speed (the audio interrupt saves
 # every NEON register).
-FLOAT_SOURCES = ("eq_math", "eq_model", "eq_panel", "filter_curve")
+FLOAT_SOURCES = ("eq_math", "eq_model", "eq_panel", "filter_curve", "voice_bank")
 NEON_SOURCES = ("hits", "joins")
-IRQ_SOURCES = ("timelock", "mix_fx")  # the audio interrupt's work, built for speed
-SPLICE_INSERT_SECTION = ".splice.{name}"
+IRQ_SOURCES = ("timelock", "mix_fx", "direction", "voices")  # the audio interrupt's work, built for speed
 
 
 def run(*args: str) -> str:
@@ -81,7 +86,7 @@ def compile_source(prefix: str, source: Path, build: Path, include: Path) -> str
     subprocess.run([prefix + "gcc", "-c", "-std=c11", *optimise, "-g",
                     "-mcpu=cortex-a8", "-marm", *fp_flags,
                     "-ffreestanding", "-fno-builtin", "-fno-common", "-fno-unwind-tables",
-                    "-fno-asynchronous-unwind-tables", "-Wall", "-Wextra", "-Werror", *version_flags(),
+                    "-fno-asynchronous-unwind-tables", "-Wall", "-Wextra", "-Werror", *version_flags(), *option_flags(),
                     f"-I{include}", str(source), "-o", str(obj)], check=True)
     return str(obj)
 
@@ -96,7 +101,7 @@ def compile_all(prefix: str, overlay_sources: Path, extension_sources: Path, bui
     ext_build = build / "ext"
     ext_build.mkdir(exist_ok=True)
     extension = [compile_source(prefix, source, ext_build, overlay_sources)
-                 for source in sorted(extension_sources.glob("*.c"))]
+                 for source in sorted(extension_sources.glob("*")) if source.suffix in (".c", ".S")]
     return overlay, extension
 
 
@@ -119,25 +124,6 @@ def make_patch(prefix: str, overlay_sources: Path, extension_sources: Path, link
     hooks = [{"address": hook["address"],
               "word": branch(number(hook["address"]), names[hook["target"]], hook["instruction"]).hex()}
              for hook in layout["hooks"]]
-    # A splice fills space the overlay reserves with ranges of the stock
-    # image, copied when the patch is applied, around blocks of our own.
-    splices = []
-    for splice in layout["splices"]:
-        parts, size = [], 0
-        for part in splice["parts"]:
-            if "stock" in part:
-                parts.append({"stock": part["stock"]})
-                size += number(part["stock"][1])
-            else:
-                section = SPLICE_INSERT_SECTION.format(name=part["insert"])
-                block = build / (part["insert"] + ".bin")
-                subprocess.run([prefix + "objcopy", "-O", "binary", "--only-section=" + section, str(elf), str(block)], check=True)
-                parts.append({"data": block.read_bytes().hex()})
-                size += len(block.read_bytes())
-        if size != names[splice["end"]] - names[splice["target"]]:
-            raise ValueError(f"splice {splice['target']} does not fill its space")
-        splices.append({"address": f"0x{names[splice['target']]:08x}", "parts": parts})
-
     # The extension links against the stock addresses and the overlay's own
     # symbols. Names both define (memcpy and friends) resolve to stock.
     stock_names = set(re.findall(r"PROVIDE\((\w+) =", abi.read_text()))
@@ -158,8 +144,8 @@ def make_patch(prefix: str, overlay_sources: Path, extension_sources: Path, link
         raise ValueError("extension header moved")
     struct.pack_into("<II", image, number(fields["file_bytes_offset"]), len(image), bss_bytes)
 
-    patch = {"format": 1, "base_sha256": layout["firmware"]["app_sha256"], "overlay": overlay.hex(),
-             "hooks": hooks, "splices": splices, "extension": {"image": image.hex()}}
+    patch = {"format": PATCH_FORMAT, "base_sha256": layout["firmware"]["app_sha256"], "overlay": overlay.hex(),
+             "hooks": hooks, "extension": {"image": image.hex()}}
     decode_patch(json.dumps(patch).encode(), layout)
     patch["_summary"] = (f"{len(overlay)}/{end - start} overlay bytes, "
                          f"{names['patch_storage_end'] - storage_start}/{storage_end - storage_start} storage; "

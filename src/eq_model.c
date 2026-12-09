@@ -231,15 +231,11 @@ void filter_live(const struct filter_value *value, u32 channel, struct filter_va
         volts(value->source[FILTER_MOD_CUTOFF], channel);
     out->cutoff = (u16)clamped(value->cutoff + steps(octaves, EQ_STEPS_PER_OCTAVE), 0, EQ_STEP_MAX);
 }
-/* channel's inputs are the ones its cutoff CV reads (a Stereo/Right lane's
- * are its master's). */
-static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const struct filter_value *v)
+/* A lane's vectors for a setting; channel's inputs are the ones its cutoff
+ * CV reads (a Stereo/Right lane's are its master's). */
+static void filter_vectors(const struct filter_value *used, u32 channel, s32 row[FILTER_VECTORS])
 {
-    s32 row[FILTER_VECTORS];
-    if (v->type != FILTER_OFF) filter_last_on[ch] = *v;
-    const struct filter_value *used = v->type != FILTER_OFF || !filter_last_on[ch].type ? v : &filter_last_on[ch];
     filter_lane(used, row);
-    if (v->type == FILTER_OFF) row[FILTER_VECTOR_MASK] = 0;
     s32 input = routed(used, FILTER_MOD_CUTOFF) ? eq_cv_input(used->source[FILTER_MOD_CUTOFF], channel) : -1;
     if (input >= 0) {
         union { float f; s32 bits; } scale = { .f = used->amount[FILTER_MOD_CUTOFF]*(1.0f/EQ_CV_AMOUNT_MAX)*
@@ -248,6 +244,14 @@ static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const st
         row[FILTER_VECTOR_CV_SCALE] = scale.bits;
         row[FILTER_VECTOR_DYNAMIC_MASK] = -1;
     }
+}
+static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const struct filter_value *v)
+{
+    s32 row[FILTER_VECTORS];
+    if (v->type != FILTER_OFF) filter_last_on[ch] = *v;
+    const struct filter_value *used = v->type != FILTER_OFF || !filter_last_on[ch].type ? v : &filter_last_on[ch];
+    filter_vectors(used, channel, row);
+    if (v->type == FILTER_OFF) row[FILTER_VECTOR_MASK] = 0;
     s32 (*group)[4] = bank->vector[ch/4];
     for (u32 n = 0; n < FILTER_VECTORS; ++n) group[n][ch%4] = row[n];
     /* The renderer skips the moving cutoff when no lane of the group uses it. */
@@ -255,6 +259,19 @@ static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const st
     for (u32 lane = 0; lane < 4; ++lane) moves |= group[FILTER_VECTOR_DYNAMIC_MASK][lane];
     group[FILTER_VECTOR_FLAGS][FILTER_FLAG_DYNAMIC] = moves != 0;
 }
+void filter_pool_lane(const struct filter_value *base, u32 channel, u32 right, struct filter_value *rendered,
+                      s32 row[FILTER_VECTORS])
+{
+    filter_modulate(base, channel, rendered, 0);
+    rendered->override = 0;
+    if (right) {
+        rendered->cutoff = (u16)filter_right_cutoff(rendered);
+        rendered->right = 0;
+    }
+    filter_vectors(rendered, channel, row);
+    if (rendered->type == FILTER_OFF) row[FILTER_VECTOR_MASK] = 0;
+}
+
 void filter_foreground_poll(void)
 {
     if (filter_mailbox.pending) return;

@@ -113,15 +113,14 @@ static u32 round_even(double x)
 static void fft_tables(void)
 {
     static const double pi = 3.14159265358979323846;
-    static double turn[FFT_POINTS][2]; /* e^(-2 pi i k / FFT_POINTS) */
+    /* e^(-2 pi i k / FFT_POINTS), stored where each k is used */
     double c, s, wr = 1.0, wi = 0.0;
     small_turn(2.0 * pi / FFT_POINTS, &c, &s);
     for (u32 k = 0; k < FFT_POINTS; ++k) {
-        turn[k][0] = wr; turn[k][1] = -wi;
+        if (k < FFT_HALF / 2) { split_re[k] = (float)wr; split_im[k] = (float)-wi; }
+        if (!(k & 1u)) { twiddle[k / 2][0] = (float)wr; twiddle[k / 2][1] = (float)-wi; }
         double r = wr * c - wi * s; wi = wr * s + wi * c; wr = r;
     }
-    for (u32 k = 0; k < FFT_HALF / 2; ++k) { split_re[k] = (float)turn[k][0]; split_im[k] = (float)turn[k][1]; }
-    for (u32 k = 0; k < FFT_HALF; ++k) { twiddle[k][0] = (float)turn[2 * k][0]; twiddle[k][1] = (float)turn[2 * k][1]; }
     for (u32 p = 0; p < FFT_QUARTER; ++p)
         for (u32 j = 0; j < 3; ++j) {
             first_twiddle[2 * j][p] = twiddle[(j + 1) * p][0];

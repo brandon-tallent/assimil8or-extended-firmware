@@ -1,7 +1,7 @@
 #include "ext.h"
 #include "mix_fx.h"
 
-/* The extras (EQ, filter, grain, Time Lock, compressor and sends) sit beside the stock records, so
+/* The extras (EQ, filter, grain, Time Lock, compressor and sends, direction, Poly) sit beside the stock records, so
  * a stock copy of a channel or zone moves only the stock part. The overlay
  * reports each stock record copy and zone clear (Copy Channel, Copy Zone,
  * Explode, Chop, Clone, zone delete, flip and split), and this moves the
@@ -20,6 +20,8 @@ struct channel_extras {
     s16 tempo_speed;
     struct zone_extras zones[ZONES];
     struct mix_channel mix;
+    u8 direction[2];
+    u8 poly;
 };
 static struct { const u8 *at; u32 bytes; struct channel_extras extras; } held[HELD_RECORDS];
 static u32 next_held;
@@ -55,6 +57,8 @@ static void channel_get(const struct extras *e, u32 c, struct channel_extras *ou
     out->tempo_input = e->tempo_input[c];
     out->tempo_ppqn = e->tempo_ppqn[c];
     out->tempo_speed = e->tempo_speed[c];
+    memcpy(out->direction, e->extension + DIRECTION_EXTRAS_OFFSET + 2u * c, sizeof(out->direction));
+    out->poly = e->extension[POLY_EXTRAS_OFFSET + c];
     for (u32 z = 0; z < ZONES; ++z) zone_get(e, c, z, &out->zones[z]);
 }
 static void zone_put(u32 c, u32 z, const struct zone_extras *in)
@@ -77,6 +81,8 @@ static void channel_put(u32 c, const struct channel_extras *in)
     time_lock_speed[c] = in->tempo_speed;
     for (u32 z = 0; z < ZONES; ++z) zone_put(c, z, &in->zones[z]);
     mix_channel_put(c, &in->mix);
+    memcpy(patch_live.extension + DIRECTION_EXTRAS_OFFSET + 2u * c, in->direction, sizeof(in->direction));
+    patch_live.extension[POLY_EXTRAS_OFFSET + c] = in->poly;
 }
 
 /* Where a channel record (bytes PRESET_CHANNEL_BYTES) or zone record

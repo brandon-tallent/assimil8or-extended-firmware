@@ -33,9 +33,12 @@
 #define DUE_NONE              0x7fffffff
 #define ONSET_NONE            0x7fffffffffffffffll
 #define COLD                  __attribute__((noinline, section(".text.timelock_events")))
+#define POOL_WARM             __attribute__((section(".text.pool_audio"))) /* with the voice pool's code, which Poly keeps in cache */
 #define WARM_FRAMES           8       /* frames before an event that its code and lines start to be preloaded */
 #define WARM_LINES            8u      /* lines preloaded a frame */
 #define RANDOM_SEED           0x2545f491u
+#define TIMELOCK_VOICES       8u      /* the voice pool's lanes (voices.h POOL_LANES): a lock each after the channels' */
+#define TIMELOCK_LOCKS        (PRESET_CHANNELS + TIMELOCK_VOICES)
 /* timelock_set's fields, from Set parameter SET_TIME_LOCK (editor.c). */
 enum { TIMELOCK_SET_ON, TIMELOCK_SET_PLAYING, TIMELOCK_SET_TEMPO, TIMELOCK_SET_SPEED, TIMELOCK_SET_INPUT,
        TIMELOCK_SET_PPQN, TIMELOCK_SET_BEATS, TIMELOCK_SET_FIELDS };
@@ -72,8 +75,6 @@ enum { TIMELOCK_SET_ON, TIMELOCK_SET_PLAYING, TIMELOCK_SET_TEMPO, TIMELOCK_SET_S
 #define NAME_TEMPO_DIGITS     3u
 #define GUESS_BPM_LOW         90u     /* with no tempo in the name, Beats puts the loop at 90 to 180 BPM */
 #define ASCII_LOWER           0x20
-#define FNV_BASIS             0x811c9dc5u
-#define FNV_PRIME             0x01000193u
 
 /* A zone as the interrupt plays it, published by the foreground. */
 struct lock_zone {
@@ -92,7 +93,6 @@ struct lock_table {
     u8 on[PRESET_CHANNELS], pair[PRESET_CHANNELS];
     u8 clock[PRESET_CHANNELS];      /* the timelock_clocks index a channel follows, plus one; 0: none */
     u8 clock_input[CLOCKS];         /* the CV input each CV clock reads, or CLOCK_INPUT_NONE */
-    u32 own[PRESET_CHANNELS]; /* Q16 base / step, the slice's own audio against its length; 0 not moving */
 };
 
 struct fade { u32 phase, step; u8 law; };
@@ -107,7 +107,7 @@ enum { MODE_PLAY_ON, MODE_FILL, MODE_RUNOUT, MODE_WAIT, MODE_END };
 struct lock {
     /* Every frame: one cache line, and the next with a clock. */
     u8 engaged, zone, mode, mixing; /* mixing: a fade, a read fading out, or the run-out */
-    u8 warmed, waited, anchored, pad; /* the next event's lines preloaded so far; frames the fill join has waited; tick_at holds */
+    u8 warmed, waited, anchored, channel; /* the next event's (or the start's) lines preloaded so far; frames the fill join has waited; tick_at holds; the master channel */
     s32 due;                /* the output frame of the slice's next event (a fill piece, the run-out) */
     s32 o;                  /* output frames since a */
     u32 cursor;             /* the first position past a, in a's lap */
@@ -129,6 +129,7 @@ struct lock {
     u32 runout_phase;       /* Q16 of the run-out fade, then held at zero */
     u32 next_piece;         /* the next fill piece's length, drawn a join ahead for the planner */
     volatile u32 serial;    /* events so far: the planner's key */
+    s32 step;               /* a pool voice's step last frame, for the planner */
     struct fade in;         /* the voice's own fade-in after a join */
     struct stream streams[STREAMS];
     struct plan plan;       /* the foreground's search for event `serial` */
@@ -136,7 +137,18 @@ struct lock {
 
 extern struct lock_table timelock_tables[2];
 extern volatile u32 timelock_live;
-extern struct lock timelock_locks[PRESET_CHANNELS];
+extern struct lock timelock_locks[TIMELOCK_LOCKS];
+/* The voice a lock moves: a stock channel's, from the engine's vectors, or a
+ * pool lane's (ext/voices.c). */
+struct lock_target {
+    volatile u32 *head, *partner; /* the playhead, frame in the high word; its Stereo/Right partner's or 0 */
+    s32 *left, *right;            /* the samples before the envelope; right 0 without a partner */
+    s32 step;                     /* this frame's step */
+    u8 channel, zone;             /* the master channel and the zone played */
+};
+void timelock_voices_begin(void);
+void timelock_voice(u32 voice, const struct lock_target *g, s32 level);
+void timelock_voice_stop(u32 voice);
 u32 timelock_after(const struct lock_zone *z, u32 frame);
 /* A clock measured in the audio interrupt; `position` is phase-locked to
  * its ticks, each tick correcting an eighth of the error. */
@@ -148,6 +160,6 @@ struct clock {
     signed char off;               /* the last interval was long (1), short (-1) or near the period */
 };
 extern struct clock timelock_clocks[CLOCKS];
-void joins_plan(u32 channel, const struct lock_table *t);
+void joins_plan(struct lock *l, const struct lock_zone *zones, s32 step, u32 pair);
 
 #endif

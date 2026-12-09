@@ -279,6 +279,7 @@ loads and sample jobs. While one runs, another replies Busy.
 | u32 | Checksum of the channel and zone filters |
 | 8 × u8 | Each channel's Time Lock: 0 Off, 1 On |
 | u32 | CRC-32 of the mix effects' settings, the 161 bytes stream kind 7 sends |
+| 8 × u8 | Each channel's Poly: 0 Off, 1 On |
 
 Poll this to follow the module. When a checksum changes, read that part
 again. The EQ, grain and filter checksums change when the settings do; they
@@ -402,6 +403,9 @@ Set parameter's IDs. The zone byte matters only where noted.
 | 56 | Time Lock clock input | the CV clock's source, −4…23 |
 | 57 | Time Lock clock pulses | a beat, 0 (4)…96 |
 | 58 | Time Lock Beats | zone byte 0–7: the loop's length in beats, 0 Auto…128 |
+| 59 | Ping-Pong | 0 Off, 1 On (also sets Loop Mode On): a looping voice turns at each loop end instead of wrapping |
+| 60 | Reverse CV | the source, −4…23; while it is above 1.5 V the voice plays backward. A source sets Reverse Off |
+| 61 | Poly | 0 Off, 1 On: MIDI notes for the channel's other zones play on extra voices while its own voice sounds. A Stereo/Right channel sets and replies its master's. The zone byte is ignored |
 
 The sixteen modulations, n = 0…15: linear FM, exponential FM, pitch CV,
 phase CV, phase mod index, bits, aliasing, linear AM, exponential AM,

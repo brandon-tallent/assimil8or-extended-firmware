@@ -18,6 +18,7 @@ MAX_DOWNLOAD_BYTES = 4_000_000
 APP_HEADER_BYTES = 8  # file bytes, load address
 WORD_BYTES = 4
 EXTENSION_MAGIC = b"SQA8EXT1"
+PATCH_FORMAT = 2  # the .a8patch fields decode_patch checks
 # ARM branches a hook may be: b, bl and beq, with a 24-bit word offset.
 BRANCH_OPCODES = {"b": 0xEA, "bl": 0xEB, "beq": 0x0A}
 BRANCH_PIPELINE_BYTES = 8
@@ -53,16 +54,15 @@ def branch_target(address: int, word: bytes, instruction: str) -> int:
 
 
 def decode_patch(data: bytes, layout: dict) -> dict:
-    """Check a patch against the layout: it may only fill the overlay region,
-    replace the listed instructions with branches into it, and copy the listed
-    stock ranges."""
+    """Check a patch against the layout: it may only fill the overlay region
+    and replace the listed instructions with branches into it."""
     if len(data) > MAX_PATCH_BYTES:
         raise ValueError("patch exceeds size limit")
     patch = json.loads(data)
-    required = {"format", "base_sha256", "overlay", "hooks", "splices", "extension"}
+    required = {"format", "base_sha256", "overlay", "hooks", "extension"}
     if not isinstance(patch, dict) or not required <= set(patch) <= required | {"result"}:
         raise ValueError("invalid patch fields")
-    if type(patch["format"]) is not int or patch["format"] != 1:
+    if type(patch["format"]) is not int or patch["format"] != PATCH_FORMAT:
         raise ValueError("unsupported patch format")
     if patch["base_sha256"] != layout["firmware"]["app_sha256"]:
         raise ValueError("patch targets an unsupported firmware")
@@ -85,29 +85,6 @@ def decode_patch(data: bytes, layout: dict) -> dict:
             raise ValueError("hook leaves the overlay")
         hooks[address] = word
 
-    splices = []
-    if not isinstance(patch["splices"], list) or len(patch["splices"]) != len(layout["splices"]):
-        raise ValueError("invalid splice count")
-    for splice, allowed in zip(patch["splices"], layout["splices"]):
-        if not isinstance(splice, dict) or set(splice) != {"address", "parts"}:
-            raise ValueError("invalid splice fields")
-        address, parts = number(splice["address"]), []
-        if not isinstance(splice["parts"], list) or len(splice["parts"]) != len(allowed["parts"]):
-            raise ValueError("splice differs from the layout")
-        for part, shape in zip(splice["parts"], allowed["parts"]):
-            if "stock" in shape:
-                if part != {"stock": shape["stock"]}:
-                    raise ValueError("splice copies an unlisted range")
-                parts.append(("stock", number(part["stock"][0]), number(part["stock"][1])))
-            else:
-                if not isinstance(part, dict) or set(part) != {"data"}:
-                    raise ValueError("invalid splice part")
-                parts.append(("data", bytes.fromhex(part["data"]), 0))
-        size = sum(len(a) if kind == "data" else b for kind, a, b in parts)
-        if not start <= address or address + size > start + len(overlay):
-            raise ValueError("splice escapes the overlay")
-        splices.append((address, parts))
-
     extension = patch["extension"]
     if not isinstance(extension, dict) or set(extension) != {"image"}:
         raise ValueError("invalid extension fields")
@@ -121,7 +98,7 @@ def decode_patch(data: bytes, layout: dict) -> dict:
     result = patch.get("result")
     if result is not None and (not isinstance(result, dict) or set(result) != {"build_id", "app_sha256", "extension_sha256"}):
         raise ValueError("invalid result fields")
-    return {"overlay": overlay, "hooks": hooks, "splices": splices, "extension": image, "result": result}
+    return {"overlay": overlay, "hooks": hooks, "extension": image, "result": result}
 
 
 def read_app(data: bytes, layout: dict) -> bytes:
@@ -148,12 +125,6 @@ def apply_patch(app: bytes, patch_data: bytes, layout: dict | None = None) -> tu
     for address, word in patch["hooks"].items():
         image[address - base:address - base + WORD_BYTES] = word
     image[start - base:end - base] = patch["overlay"] + bytes(end - start - len(patch["overlay"]))
-    for address, parts in patch["splices"]:
-        at = address - base
-        for kind, a, b in parts:
-            chunk = a if kind == "data" else stock[a - base:a - base + b]
-            image[at:at + len(chunk)] = chunk
-            at += len(chunk)
     # The identity record: the build ID is the image's hash with the record's
     # ID and CRC zero, and the CRC covers the image with only itself zero.
     payload = memoryview(image)[APP_HEADER_BYTES:]

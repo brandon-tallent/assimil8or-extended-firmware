@@ -94,8 +94,12 @@ extern const u16 mix_low_cut_hz[MIX_FILTER_STEPS], mix_high_cut_hz[MIX_FILTER_ST
 enum {
     MIX_SET_COMP, MIX_SET_REVERB_SEND = MIX_SET_COMP + sizeof(struct mix_comp_set), MIX_SET_DELAY_SEND,
     MIX_SET_SEND_PRE, MIX_SET_SEND_ROUTE, MIX_SET_BUS = MIX_SET_SEND_ROUTE + 2 * MIX_SEND_ROUTES,
-    MIX_SET_BUS_ROUTE = MIX_SET_BUS + MIX_BUS_BYTES, MIX_SET_STATUS = MIX_SET_BUS_ROUTE + 2 * MIX_BUS_ROUTES, MIX_SET_IDS
+    MIX_SET_BUS_ROUTE = MIX_SET_BUS + MIX_BUS_BYTES, MIX_SET_STATUS = MIX_SET_BUS_ROUTE + 2 * MIX_BUS_ROUTES,
+    MIX_SET_BYPASS, MIX_SET_IDS
 };
+/* Bypass (0 or 1, a channel's): its compressor, Drive and sends stop while
+ * their settings stay; for hearing the channel without them. Not saved. */
+extern u8 mix_bypass;
 /* Status: each compressor's gain reduction in whole dB (eight channels,
  * then the mix), then u16 the delay's tempo in tenths of BPM. */
 #define MIX_STATUS_BYTES (MIX_CHANNELS + 1u + 2u)

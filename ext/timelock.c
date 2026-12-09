@@ -8,7 +8,7 @@
 
 struct lock_table timelock_tables[2];
 volatile u32 timelock_live;
-struct lock timelock_locks[PRESET_CHANNELS];
+struct lock timelock_locks[TIMELOCK_LOCKS];
 static u32 sine[SINE_STEPS + 1];     /* Q30 sin(pi/2 i/SINE_STEPS) */
 static u32 reciprocal[FADES_MAX + 1]; /* Q16 / n: a fade's phase step */
 static u32 seed = RANDOM_SEED;
@@ -20,18 +20,16 @@ static u32 frame_start; /* cycle count at the frame's start */
 
 /* ---- interrupt ---- */
 
-static inline u64 playhead_get(u32 c)
+static inline u64 playhead_get(const volatile u32 *head) { return ((u64)head[1] << 32) | head[0]; }
+
+static inline void playhead_set(volatile u32 *head, u64 value)
 {
-    u32 at = PLAYHEAD_VECTOR + c * PLAYHEAD_BYTES;
-    return ((u64)REG32(at + 4u) << 32) | REG32(at);
+    head[0] = (u32)value;
+    head[1] = (u32)(value >> 32);
 }
 
-static inline void playhead_set(u32 c, u64 value)
-{
-    u32 at = PLAYHEAD_VECTOR + c * PLAYHEAD_BYTES;
-    REG32(at) = (u32)value;
-    REG32(at + 4u) = (u32)(value >> 32);
-}
+/* A stock channel's playhead in the engine's vector. */
+static inline volatile u32 *channel_head(u32 c) { return (volatile u32 *)(PLAYHEAD_VECTOR + c * PLAYHEAD_BYTES); }
 
 /* The high word of a signed product: one smmul. */
 static inline s32 high(s32 a, s32 b) { return (s32)(((s64)a * b) >> 32); }
@@ -164,6 +162,13 @@ static u32 jittered(u32 piece)
     return piece - (piece >> PIECE_JITTER_SHIFT) + jitter;
 }
 
+/* The slice's own audio against its length (Q16 base / step), from the
+ * voice's step now: 0 when it stands still or runs backwards. */
+static u32 own_of(const struct lock_target *g, const struct lock_zone *z)
+{
+    return g->step > 0 && z->base ? (u32)(((u64)z->base << 16) / (u32)g->step) : 0;
+}
+
 /* A slice starts: decide how it plays at this pitch. */
 COLD static void slice_plan(struct lock *l, const struct lock_zone *z, u32 own_q16)
 {
@@ -197,7 +202,7 @@ COLD static void slice_plan(struct lock *l, const struct lock_zone *z, u32 own_q
 
 /* Move the voice (and its Stereo/Right partner) to `to` (unrolled) and fade
  * the read it leaves out over `frames`; the voice fades in. */
-COLD static void join(struct lock *l, u32 c, u32 pair, const struct lock_zone *z, s64 now, s64 to, u32 frames, u32 law, int heard)
+COLD static void join(struct lock *l, const struct lock_target *g, const struct lock_zone *z, s64 now, s64 to, u32 frames, u32 law, int heard)
 {
     s64 gap = to - (now + l->lap);
     if (gap < (s64)SKIP_Q32 && gap > -(s64)SKIP_Q32) { ++timelock_stats.skipped; return; }
@@ -224,24 +229,25 @@ COLD static void join(struct lock *l, u32 c, u32 pair, const struct lock_zone *z
     s64 lowest = frames_q32(z->first + READ_MARGIN), highest = frames_q32(z->end - READ_MARGIN);
     if (real < lowest) real = lowest;
     if (real > highest) real = highest;
-    playhead_set(c, (u64)real);
-    if (pair) playhead_set(c + 1, (u64)real);
+    playhead_set(g->head, (u64)real);
+    if (g->partner) playhead_set(g->partner, (u64)real);
     l->expect = real;
     ++timelock_stats.joins;
 }
 
 /* The fading reads and the voice's gains, mixed into this frame. */
-static __attribute__((noinline)) void mix_frame(struct lock *l, s32 *mix, u32 c, u32 pair, const struct lock_zone *z, s32 step)
+static __attribute__((noinline)) void mix_frame(struct lock *l, const struct lock_target *g, const struct lock_zone *z)
 {
-    u32 g = ONE_Q30;
-    if (!fade_done(&l->in)) { g = fade_in_gain(&l->in); l->in.phase += l->in.step; }
-    if (l->mode == MODE_WAIT) g = 0;
+    s32 step = g->step;
+    u32 gain = ONE_Q30;
+    if (!fade_done(&l->in)) { gain = fade_in_gain(&l->in); l->in.phase += l->in.step; }
+    if (l->mode == MODE_WAIT) gain = 0;
     else if (l->runout_phase) {
-        g = (u32)(((u64)g * sine_at((1u << 16) - l->runout_phase)) >> 30);
+        gain = (u32)(((u64)gain * sine_at((1u << 16) - l->runout_phase)) >> 30);
         l->runout_phase += reciprocal[RUNOUT_FRAMES];
         if (l->runout_phase >= (1u << 16)) { l->mode = MODE_WAIT; l->due = 0; }
     }
-    s64 left = scale30(mix[c], g), right = pair ? scale30(mix[c + 1], g) : 0;
+    s64 left = scale30(*g->left, gain), right = g->right ? scale30(*g->right, gain) : 0;
     for (u32 n = 0; n < STREAMS; ++n) {
         struct stream *s = &l->streams[n];
         if (!s->active) continue;
@@ -254,35 +260,36 @@ static __attribute__((noinline)) void mix_frame(struct lock *l, s32 *mix, u32 c,
         s32 f = (s32)((u32)s->position >> 1);
         __builtin_prefetch(z->pcm[0] + frame + CACHE_LINE_BYTES / sizeof(s32));
         left += heard(interpolate(z->pcm[0] + frame, f), w);
-        if (pair && z->pcm[1]) {
+        if (g->right && z->pcm[1]) {
             __builtin_prefetch(z->pcm[1] + frame + CACHE_LINE_BYTES / sizeof(s32));
             right += heard(interpolate(z->pcm[1] + frame, f), w);
         }
         s->out.phase += s->out.step;
         if (fade_done(&s->out)) s->active = 0;
     }
-    mix[c] = saturate(left);
-    if (pair) mix[c + 1] = saturate(right);
+    *g->left = saturate(left);
+    if (g->right) *g->right = saturate(right);
     l->mixing = !fade_done(&l->in) || l->streams[0].active || l->streams[1].active || l->runout_phase || l->mode == MODE_WAIT;
 }
 
 /* Keep the voice where it is for the next frame: it waits, silent, for the
  * next hit. */
-COLD static void hold(struct lock *l, u32 c, u32 pair, s64 now, s32 step)
+COLD static void hold(struct lock *l, const struct lock_target *g, s64 now)
 {
-    u64 at = (u64)(now - ((s64)step << STEP_TO_Q32));
-    playhead_set(c, at);
-    if (pair) playhead_set(c + 1, at);
+    u64 at = (u64)(now - ((s64)g->step << STEP_TO_Q32));
+    playhead_set(g->head, at);
+    if (g->partner) playhead_set(g->partner, at);
     l->expect = (s64)at;
 }
 
 static void disengage(struct lock *l) { memset(l, 0, sizeof(*l)); }
 
 /* Start following the voice where it is. */
-COLD static void engage(struct lock *l, const struct lock_zone *z, u32 zone, s64 at, u32 own_q16)
+COLD static void engage(struct lock *l, const struct lock_target *g, const struct lock_zone *z, s64 at)
 {
+    u32 own_q16 = own_of(g, z);
     disengage(l);
-    l->engaged = 1; l->zone = (u8)zone;
+    l->engaged = 1; l->zone = g->zone; l->channel = g->channel;
     l->timeline = l->expect = at;
     slice_start(l, z, (u32)(at >> 32));
     slice_end(l, z);
@@ -293,14 +300,15 @@ COLD static void engage(struct lock *l, const struct lock_zone *z, u32 zone, s64
 }
 
 /* The next slice, a fill piece, the run-out, or holding the voice. */
-COLD static void event(struct lock *l, u32 c, u32 pair, const struct lock_zone *z, const struct lock_table *t, s64 now, s32 step)
+COLD static void event(struct lock *l, const struct lock_target *g, const struct lock_zone *z, s64 now)
 {
+    s32 step = g->step;
     s64 at = now + l->lap, per = (s64)step << STEP_TO_Q32;
     if (l->timeline >= l->onset_at) {
         if (!l->b_hit) { /* the zone's end: play out, or stay held when the slice ran out */
             l->onset_at = ONSET_NONE;
             if (l->mode != MODE_WAIT) { l->mode = MODE_END; l->due = DUE_NONE; return; }
-            hold(l, c, pair, now, step);
+            hold(l, g, now);
             return;
         }
         /* The voice reaches the hit on time: it reads the frames before the
@@ -313,13 +321,13 @@ COLD static void event(struct lock *l, u32 c, u32 pair, const struct lock_zone *
         ++l->serial;
         l->a = l->b; l->a_lap = l->b_lap; l->cursor = l->b_index + 1;
         slice_end(l, z);
-        slice_plan(l, z, t->own[c]);
+        slice_plan(l, z, own_of(g, z));
         l->o = -(s32)output_frames(z, early);
-        join(l, c, pair, z, now, to, PREROLL_FRAMES, law, heard);
+        join(l, g, z, now, to, PREROLL_FRAMES, law, heard);
         ++timelock_stats.onsets;
         return;
     }
-    if (l->mode == MODE_WAIT) { hold(l, c, pair, now, step); return; }
+    if (l->mode == MODE_WAIT) { hold(l, g, now); return; }
     if (l->mode == MODE_RUNOUT) {
         /* The slice's own audio ends: fade it in time. */
         if (!l->runout_phase && step > 0 && at + (s64)RUNOUT_FRAMES * per >= l->b) {
@@ -344,16 +352,19 @@ COLD static void event(struct lock *l, u32 c, u32 pair, const struct lock_zone *
     ++l->serial;
     if (to < lo) to = lo;
     if (to > hi) to = hi;
-    join(l, c, pair, z, now, to, l->xfade, law, 1);
+    join(l, g, z, now, to, l->xfade, law, 1);
     ++timelock_stats.fills;
     l->due = last ? DUE_NONE : l->o + (s32)piece;
     l->next_piece = jittered(l->piece);
 }
 
 extern const u8 timelock_events_start[], timelock_events_end[];
+void __aeabi_uldivmod(void);                /* the stock 64-bit divide, which a slice's plan calls */
+#define DIVIDE_LINES 6u
 
-/* Preloads the next event's code and data into L2, a few lines a frame. */
-static void warm(struct lock *l, const struct lock_zone *z)
+/* Preloads the next event's code and data into L2, a few lines a frame: 1
+ * once every line has been asked for. */
+static int warm(struct lock *l, const struct lock_zone *z)
 {
     u32 code = (u32)(timelock_events_end - timelock_events_start), first = (u32)l->warmed * WARM_LINES * CACHE_LINE_BYTES;
     for (u32 i = 0; i < WARM_LINES; ++i) {
@@ -362,10 +373,11 @@ static void warm(struct lock *l, const struct lock_zone *z)
         else {
             u32 data = (at - code) / CACHE_LINE_BYTES;
             if (data < sizeof(*l) / CACHE_LINE_BYTES) __builtin_prefetch((const u8 *)l + (data + 1u) * CACHE_LINE_BYTES);
-            else { __builtin_prefetch(z->positions + l->cursor); __builtin_prefetch(z->positions + l->b_index); return; }
+            else { __builtin_prefetch(z->positions + l->cursor); __builtin_prefetch(z->positions + l->b_index); return 1; }
         }
     }
     ++l->warmed;
+    return 0;
 }
 
 /* An event may run this frame: one a frame, and not once the frame's work
@@ -447,6 +459,38 @@ static inline void timeline_frame(struct lock *l, const struct lock_zone *z, con
     if (next > l->timeline) l->timeline = next;
 }
 
+/* A lock's frame on its voice, after the voice's kernel and before its envelope. */
+static void lock_frame(struct lock *l, const struct lock_target *g, const struct lock_zone *z, const struct lock_table *t)
+{
+    s32 step = g->step;
+    s64 now = (s64)playhead_get(g->head);
+    l->expect += (s64)step << STEP_TO_Q32;
+    if (looping(z) && l->expect >= frames_q32(z->turn)) { l->expect -= round_q32(z); l->lap += round_q32(z); } /* the voice comes round */
+    s64 off = now - l->expect;
+    if (!l->engaged || l->zone != g->zone || off > (s64)FOLLOW_Q32 || off < -(s64)FOLLOW_Q32) {
+        /* A note started or the voice moved. The start's code and lines are
+         * preloaded first, a few a frame, while the voice plays as it is;
+         * then the lock follows it from where it has got to. */
+        if (l->engaged) disengage(l);
+        if (!l->warmed) for (u32 n = 0; n < DIVIDE_LINES; ++n) __builtin_prefetch((const u8 *)__aeabi_uldivmod + n * CACHE_LINE_BYTES);
+        if (!warm(l, z)) return;
+        if (room()) engage(l, g, z, now);
+        return;
+    }
+    l->expect = now;
+    timeline_frame(l, z, t->clock[g->channel] ? &timelock_clocks[t->clock[g->channel] - 1] : 0);
+    ++l->o;
+    /* This frame was read where the voice was; a write moves the next. */
+    if (l->mixing) mix_frame(l, g, z);
+    if (l->timeline + (s64)WARM_FRAMES * ((s64)z->base << STEP_TO_Q32) >= l->onset_at || l->o + WARM_FRAMES >= l->due) warm(l, z);
+    if (l->timeline >= l->onset_at) { if (room()) { l->warmed = 0; event(l, g, z, now); } return; }
+    if (l->o < l->due) return;
+    /* A fill piece waits a frame while the fades are full. */
+    if (l->mode == MODE_FILL && streams_live >= FILL_STREAMS_MAX && l->waited < FILL_WAIT_MAX) { l->due = l->o + 1; ++l->waited; ++timelock_stats.waits; return; }
+    l->waited = 0;
+    if (room()) { l->warmed = 0; event(l, g, z, now); }
+}
+
 static void channel_frame(u32 c, s32 *mix, const s32 *steps, const struct lock_table *t)
 {
     struct lock *l = &timelock_locks[c];
@@ -454,30 +498,37 @@ static void channel_frame(u32 c, s32 *mix, const s32 *steps, const struct lock_t
     const struct lock_zone *z = &t->zone[c][zone];
     u32 pair = t->pair[c];
     if (!t->on[c] || !z->count || (s32)REG32(LEVEL_WORD_BASE + c * LEVEL_WORD_STRIDE) < LEVEL_SILENT) {
-        if (l->engaged) disengage(l);
+        if (l->engaged || l->warmed) disengage(l);
         return;
     }
-    s32 step = steps[c];
-    s64 now = (s64)playhead_get(c);
-    l->expect += (s64)step << STEP_TO_Q32;
-    if (looping(z) && l->expect >= frames_q32(z->turn)) { l->expect -= round_q32(z); l->lap += round_q32(z); } /* the voice comes round */
-    s64 off = now - l->expect;
-    if (!l->engaged || l->zone != zone || off > (s64)FOLLOW_Q32 || off < -(s64)FOLLOW_Q32) {
-        engage(l, z, zone, now, t->own[c]);
+    struct lock_target g = { channel_head(c), pair ? channel_head(c + 1) : 0, &mix[c], pair ? &mix[c + 1] : 0,
+                             steps[c], (u8)c, (u8)zone };
+    lock_frame(l, &g, z, t);
+}
+
+/* The voice pool's locks run in the pool's frame, after the channels'
+ * (ext/voices.c): its own start for the event budget, the frame's events left. */
+POOL_WARM void timelock_voices_begin(void) { frame_start = cpu_cycles(); }
+
+/* Pool voice `voice` as `g` describes it, its envelope at `level`. */
+POOL_WARM void timelock_voice(u32 voice, const struct lock_target *g, s32 level)
+{
+    struct lock *l = &timelock_locks[PRESET_CHANNELS + voice];
+    const struct lock_table *t = &timelock_tables[timelock_live];
+    const struct lock_zone *z = &t->zone[g->channel][g->zone];
+    if (!timelock_active() || !t->on[g->channel] || !z->count || level < (s32)LEVEL_SILENT) {
+        if (l->engaged || l->warmed) disengage(l);
         return;
     }
-    l->expect = now;
-    timeline_frame(l, z, t->clock[c] ? &timelock_clocks[t->clock[c] - 1] : 0);
-    ++l->o;
-    /* This frame was read where the voice was; a write moves the next. */
-    if (l->mixing) mix_frame(l, mix, c, pair, z, step);
-    if (l->timeline + (s64)WARM_FRAMES * ((s64)z->base << STEP_TO_Q32) >= l->onset_at || l->o + WARM_FRAMES >= l->due) warm(l, z);
-    if (l->timeline >= l->onset_at) { if (room()) { l->warmed = 0; event(l, c, pair, z, t, now, step); } return; }
-    if (l->o < l->due) return;
-    /* A fill piece waits a frame while the channels' fades are full. */
-    if (l->mode == MODE_FILL && streams_live >= FILL_STREAMS_MAX && l->waited < FILL_WAIT_MAX) { l->due = l->o + 1; ++l->waited; ++timelock_stats.waits; return; }
-    l->waited = 0;
-    if (room()) { l->warmed = 0; event(l, c, pair, z, t, now, step); }
+    l->step = g->step;
+    lock_frame(l, g, z, t);
+}
+
+/* Pool voice `voice` ended. */
+POOL_WARM void timelock_voice_stop(u32 voice)
+{
+    struct lock *l = &timelock_locks[PRESET_CHANNELS + voice];
+    if (l->engaged || l->warmed) disengage(l);
 }
 
 /* The audio interrupt's frame, from grain mode's hook. */
@@ -509,6 +560,11 @@ void timelock_frame(s32 *mix, const s32 *steps)
         __builtin_prefetch(&t->zone[c][REG32(ZONE_SELECTOR_BASE + c * ZONE_SELECTOR_STRIDE) & ZONE_SELECTOR_MASK]);
         if (l->mixing) { __builtin_prefetch(&l->streams[0]); live_streams += l->streams[0].active + l->streams[1].active; }
     }
+    /* The pool's voices share the fades. */
+    for (u32 v = PRESET_CHANNELS; v < TIMELOCK_LOCKS; ++v) {
+        const struct lock *l = &timelock_locks[v];
+        if (l->engaged && l->mixing) live_streams += l->streams[0].active + l->streams[1].active;
+    }
     streams_live = live_streams;
     for (u32 c = 0; c < PRESET_CHANNELS; ++c) if (t->on[c]) channel_frame(c, mix, steps, t);
 }
@@ -517,7 +573,7 @@ void timelock_frame(s32 *mix, const s32 *steps)
 
 static u32 active;
 
-int timelock_active(void) { return active != 0; }
+POOL_WARM int timelock_active(void) { return active != 0; }
 
 /* A Stereo/Right channel plays as its master and takes its settings. */
 static u32 master(u32 channel)
@@ -633,43 +689,84 @@ u32 timelock_beat_q8(u32 channel)
 
 /* A zone's sample range, as the voice plays it (grain mode's ranges), and
  * the timeline's speed at the channel's tempo. */
-static void zone_build(struct lock_zone *out, u32 channel, u32 zone, u32 pair)
+/* What a zone's lock depends on, read fresh each pass; the zone is worked
+ * out again only when these change. */
+struct zone_inputs {
+    const u8 *sample;
+    const u32 *positions;
+    u32 count, analysed, left, right, frames, rate, start, end, loop, length;
+    u32 tempo, speed, span, beats, ppqn, period_q8;
+    u8 reverse, loop_mode, side, pair;
+};
+static struct zone_inputs zone_seen[PRESET_CHANNELS][ZONES];
+
+/* Word by word: the library memcmp and memcpy go a byte at a time. */
+static int same_words(const void *a, const void *b, u32 bytes)
 {
-    memset(out, 0, sizeof(*out));
+    const u32 *x = a, *y = b;
+    for (u32 i = 0; i < bytes / 4u; ++i) if (x[i] != y[i]) return 0;
+    return 1;
+}
+static void copy_words(void *to, const void *from, u32 bytes)
+{
+    u32 *x = to; const u32 *y = from;
+    for (u32 i = 0; i < bytes / 4u; ++i) x[i] = y[i];
+}
+_Static_assert(sizeof(struct zone_inputs) % 4u == 0 && sizeof(struct lock_zone) % 4u == 0, "same_words takes whole words");
+
+static void zone_inputs(struct zone_inputs *in, u32 channel, u32 zone, u32 pair)
+{
+    memset(in, 0, sizeof(*in));
     const u8 *record = channel_record(channel), *z = zone_record(channel, zone);
     const u8 *sample = z[0] ? ready_sample(channel, zone) : 0;
-    if (!sample || record[CHANNEL_REVERSE]) return;
-    u32 count, analysed;
-    const u32 *positions = slice_map_find(sample, &count, &analysed);
-    if (!positions || !count) return;
-    u32 side = pair ? 0 : z[ZONE_SIDE] & 1u;
-    u32 left = REG32((u32)sample + SAMPLE_BUFFER_0 + side * 4u);
-    u32 right = pair ? REG32((u32)sample + SAMPLE_BUFFER_0 + 4u) : 0;
-    u32 frames = REG32((u32)sample + SAMPLE_FRAMES), rate = REG32((u32)sample + SAMPLE_RATE);
-    u32 start = get_u32(z + ZONE_SAMPLE_START), end = get_u32(z + ZONE_SAMPLE_END);
-    if (end > frames) end = frames;
-    if (!left || start >= end || !rate) return;
-    out->pcm[0] = (const s32 *)left + SAMPLE_GUARD_FRAMES;
-    out->pcm[1] = right ? (const s32 *)right + SAMPLE_GUARD_FRAMES : 0;
-    out->positions = positions; out->count = count;
-    out->first = start; out->end = end < analysed ? end : analysed;
-    if (out->end <= out->first + 2 * READ_MARGIN) { out->count = 0; return; }
-    u32 loop = get_u32(z + ZONE_LOOP_START), length = get_u32(z + ZONE_LOOP_LENGTH) >> ZONE_LOOP_LENGTH_SHIFT;
-    out->turn = out->end;
-    if (record[CHANNEL_LOOP_MODE] != CHANNEL_LOOP_OFF && loop >= start && length && loop + length <= out->end) {
-        out->loop = loop; out->turn = loop + length;
+    if (!sample) return;
+    in->sample = sample;
+    in->reverse = record[CHANNEL_REVERSE];
+    in->loop_mode = record[CHANNEL_LOOP_MODE];
+    in->pair = (u8)pair;
+    in->side = pair ? 0 : z[ZONE_SIDE] & 1u;
+    in->positions = slice_map_find(sample, &in->count, &in->analysed);
+    in->left = REG32((u32)sample + SAMPLE_BUFFER_0 + in->side * 4u);
+    in->right = pair ? REG32((u32)sample + SAMPLE_BUFFER_0 + 4u) : 0;
+    in->frames = REG32((u32)sample + SAMPLE_FRAMES);
+    in->rate = REG32((u32)sample + SAMPLE_RATE);
+    in->start = get_u32(z + ZONE_SAMPLE_START);
+    in->end = get_u32(z + ZONE_SAMPLE_END);
+    in->loop = get_u32(z + ZONE_LOOP_START);
+    in->length = get_u32(z + ZONE_LOOP_LENGTH) >> ZONE_LOOP_LENGTH_SHIFT;
+    in->tempo = tempo_of(channel);
+    if (in->tempo == TIME_LOCK_TEMPO_SPEED) in->speed = (u32)(TIME_LOCK_SPEED_UNITY + time_lock_speed[tempo_channel(channel)]);
+    else if (in->tempo != TIME_LOCK_TEMPO_OWN) {
+        in->span = zone_span(record, z, in->frames);
+        in->beats = time_lock_beats[channel][zone];
+        in->ppqn = clock_ppqn(channel);
+        in->period_q8 = clock_of(channel)->period_q8;
     }
-    u64 own = ((u64)rate << AUDIO_STEP_SHIFT) / OUTPUT_HZ, base = own;
-    u32 tempo = tempo_of(channel);
-    if (tempo == TIME_LOCK_TEMPO_SPEED) base = own * (u32)(TIME_LOCK_SPEED_UNITY + time_lock_speed[tempo_channel(channel)]) / TIME_LOCK_SPEED_UNITY;
-    else if (tempo != TIME_LOCK_TEMPO_OWN) {
-        u32 span = zone_span(record, z, frames), beats = time_lock_beats[channel][zone];
-        if (!beats) beats = timelock_guess(sample, span, rate);
-        u64 ticks = (u64)beats * clock_ppqn(channel);
-        out->tick = (s64)(((u64)span << 32) / ticks);
-        const struct clock *k = clock_of(channel);
+}
+
+static void zone_build(struct lock_zone *out, const struct zone_inputs *in)
+{
+    memset(out, 0, sizeof(*out));
+    if (!in->sample || in->reverse || !in->positions || !in->count) return;
+    u32 end = in->end > in->frames ? in->frames : in->end;
+    if (!in->left || in->start >= end || !in->rate) return;
+    out->pcm[0] = (const s32 *)in->left + SAMPLE_GUARD_FRAMES;
+    out->pcm[1] = in->right ? (const s32 *)in->right + SAMPLE_GUARD_FRAMES : 0;
+    out->positions = in->positions; out->count = in->count;
+    out->first = in->start; out->end = end < in->analysed ? end : in->analysed;
+    if (out->end <= out->first + 2 * READ_MARGIN) { out->count = 0; return; }
+    out->turn = out->end;
+    if (in->loop_mode != CHANNEL_LOOP_OFF && in->loop >= in->start && in->length && in->loop + in->length <= out->end) {
+        out->loop = in->loop; out->turn = in->loop + in->length;
+    }
+    u64 own = ((u64)in->rate << AUDIO_STEP_SHIFT) / OUTPUT_HZ, base = own;
+    if (in->tempo == TIME_LOCK_TEMPO_SPEED) base = own * in->speed / TIME_LOCK_SPEED_UNITY;
+    else if (in->tempo != TIME_LOCK_TEMPO_OWN) {
+        u32 beats = in->beats ? in->beats : timelock_guess(in->sample, in->span, in->rate);
+        u64 ticks = (u64)beats * in->ppqn;
+        out->tick = (s64)(((u64)in->span << 32) / ticks);
         /* Until the clock is measured: the sample's own speed. */
-        if (k->period_q8) base = ((u64)span << (AUDIO_STEP_SHIFT + 8)) / (ticks * k->period_q8);
+        if (in->period_q8) base = ((u64)in->span << (AUDIO_STEP_SHIFT + 8)) / (ticks * in->period_q8);
         if (base > own << SPEED_RANGE_SHIFT) base = own << SPEED_RANGE_SHIFT;
         if (base < (own >> SPEED_RANGE_SHIFT) + 1) base = (own >> SPEED_RANGE_SHIFT) + 1;
     }
@@ -678,29 +775,29 @@ static void zone_build(struct lock_zone *out, u32 channel, u32 zone, u32 pair)
     out->loop_index = (u16)(out->loop ? timelock_after(out, out->loop - 1u) : 0u);
 }
 
-/* A zone's sample name, hashed (FNV-1a). */
-static u32 name_hash(const u8 *zone)
-{
-    u32 h = FNV_BASIS;
-    for (u32 i = 0; i < ZONE_NAME_BYTES && zone[i]; ++i) h = (h ^ zone[i]) * FNV_PRIME;
-    return h;
-}
-
 /* A Beats set by hand belongs to the zone's sample: a new sample in the zone
  * puts it back to Auto. A preset load or record copy brings its own. */
 static void beats_follow_samples(void)
 {
-    static u32 names[PRESET_CHANNELS][ZONES], loaded, copies, started;
-    u32 now[PRESET_CHANNELS][ZONES], load = patch_grain_loaded, copy = records_copied_count;
-    for (u32 c = 0; c < PRESET_CHANNELS; ++c)
-        for (u32 z = 0; z < ZONES; ++z) now[c][z] = name_hash(zone_record(c, z));
+    static u32 names[PRESET_CHANNELS][ZONES][ZONE_NAME_BYTES / 4u]; /* zone records are word aligned */
+    static u32 loaded, copies, started;
+    u32 load = patch_grain_loaded, copy = records_copied_count;
     int adopt = !started || load != loaded || patch_grain_loaded != load
         || copy != copies || records_copied_count != copy;
-    for (u32 c = 0; c < PRESET_CHANNELS; ++c)
-        for (u32 z = 0; z < ZONES; ++z)
-            if (!adopt && now[c][z] != names[c][z]) time_lock_beats[c][z] = 0;
-    memcpy(names, now, sizeof(names));
-    loaded = patch_grain_loaded; copies = records_copied_count; started = 1;
+    /* One channel a pass, all of them after a load or copy: the names are cold in the caches. */
+    static u32 next;
+    u32 first = adopt ? 0 : next, last = adopt ? PRESET_CHANNELS : next + 1u;
+    next = (next + 1u) % PRESET_CHANNELS;
+    for (u32 c = first; c < last; ++c)
+        for (u32 z = 0; z < ZONES; ++z) {
+            const u32 *name = (const u32 *)zone_record(c, z);
+            u32 *seen = names[c][z], i = 0;
+            while (i < ZONE_NAME_BYTES / 4u && seen[i] == name[i]) ++i;
+            if (i == ZONE_NAME_BYTES / 4u) continue;
+            if (!adopt) time_lock_beats[c][z] = 0;
+            for (i = 0; i < ZONE_NAME_BYTES / 4u; ++i) seen[i] = name[i];
+        }
+    loaded = load; copies = copy; started = 1;
 }
 
 void timelock_foreground(void)
@@ -719,9 +816,14 @@ void timelock_foreground(void)
     }
     u32 next = timelock_live ^ 1u;
     struct lock_table *t = &timelock_tables[next];
-    memset(t, 0, sizeof(*t));
+    const struct lock_table *now = &timelock_tables[timelock_live];
+    /* The zones of a channel that is off are never read: only the rest is cleared and compared. */
+    memset(t->on, 0, sizeof(t->on)); memset(t->pair, 0, sizeof(t->pair)); memset(t->clock, 0, sizeof(t->clock));
     memset(t->clock_input, CLOCK_INPUT_NONE, sizeof(t->clock_input));
     u32 any = 0;
+    static u32 refresh;
+    u32 carried = 0; /* channels whose zones stay as published */
+    refresh = (refresh + 1u) % (PRESET_CHANNELS * ZONES);
     for (u32 c = 0; c < PRESET_CHANNELS; ++c) {
         if (channel_record(c)[CHANNEL_MODE] == CHANNEL_MODE_STEREO_RIGHT) continue;
         /* The clock it follows: MIDI, or the CV clock of the channel whose tempo it takes.
@@ -734,24 +836,38 @@ void timelock_foreground(void)
         if (c == grain_playing_channel()) continue;
         t->pair[c] = c + 1 < PRESET_CHANNELS && channel_record(c + 1)[CHANNEL_MODE] == CHANNEL_MODE_STEREO_RIGHT;
         if (t->pair[c] && grain_playing_channel() == c + 1) continue;
-        for (u32 z = 0; z < ZONES; ++z)
-            if (timelock_wanted(c)) { zone_build(&t->zone[c][z], c, z, t->pair[c]); t->on[c] = 1; any = 1; }
+        if (!timelock_wanted(c)) continue;
+        /* A zone's inputs are read cold: one zone a pass, a channel just turned on all at once. */
+        if (!now->on[c] || c == refresh / ZONES)
+            for (u32 z = 0; z < ZONES; ++z) {
+                struct zone_inputs in;
+                if (now->on[c] && z != refresh % ZONES) { t->zone[c][z] = now->zone[c][z]; continue; }
+                zone_inputs(&in, c, z, t->pair[c]);
+                if (now->on[c] && same_words(&in, &zone_seen[c][z], sizeof(in))) t->zone[c][z] = now->zone[c][z];
+                else { zone_build(&t->zone[c][z], &in); zone_seen[c][z] = in; }
+            }
+        else carried |= 1u << c;
+        t->on[c] = 1; any = 1;
     }
-    /* The slice's own audio against its length follows the pitch: 0 when
-     * the voice stands still or runs backwards. */
-    for (u32 c = 0; c < PRESET_CHANNELS; ++c) {
-        if (!t->on[c]) continue;
-        s32 step = patch_grain_steps[c];
-        const struct lock_zone *z = &t->zone[c][REG32(ZONE_SELECTOR_BASE + c * ZONE_SELECTOR_STRIDE) & ZONE_SELECTOR_MASK];
-        t->own[c] = step > 0 && z->base ? (u32)(((u64)z->base << 16) / (u32)step) : 0;
-    }
-    if (memcmp(t, &timelock_tables[timelock_live], sizeof(*t))) {
+    int changed = memcmp(t->on, now->on, sizeof(t->on)) || memcmp(t->pair, now->pair, sizeof(t->pair))
+        || memcmp(t->clock, now->clock, sizeof(t->clock)) || memcmp(t->clock_input, now->clock_input, sizeof(t->clock_input));
+    for (u32 c = 0; c < PRESET_CHANNELS && !changed; ++c)
+        changed = t->on[c] && !(carried >> c & 1u) && !same_words(t->zone[c], now->zone[c], sizeof(t->zone[c]));
+    if (changed) {
+        for (u32 c = 0; c < PRESET_CHANNELS; ++c)
+            if (carried >> c & 1u) copy_words(t->zone[c], now->zone[c], sizeof(t->zone[c]));
         MEMORY_BARRIER();
         timelock_live = next;
     }
     if (any != active) { active = any; audio_hook_update(); }
+    const struct lock_table *live = &timelock_tables[timelock_live];
     for (u32 c = 0; c < PRESET_CHANNELS; ++c)
-        if (timelock_tables[timelock_live].on[c]) joins_plan(c, &timelock_tables[timelock_live]);
+        if (live->on[c]) joins_plan(&timelock_locks[c], live->zone[c], patch_grain_steps[c], live->pair[c]);
+    for (u32 v = PRESET_CHANNELS; v < TIMELOCK_LOCKS; ++v) {
+        struct lock *l = &timelock_locks[v];
+        u32 c = l->channel;
+        if (l->engaged && c < PRESET_CHANNELS && live->on[c]) joins_plan(l, live->zone[c], l->step, live->pair[c]);
+    }
 }
 
 /* Set parameter SET_TIME_LOCK + field (PROTOCOL.md); replies the stored value. */

@@ -34,7 +34,8 @@
  * fills the bank (eq_model.c, eq_math.c).
  *
  * Called from patch_channel_eq before it sets up its own registers: the
- * eight channels arrive in q4 and q5 and leave there. Uses r0-r8, r12 and
+ * eight channels arrive in q4 and q5 and leave there. The voice pool runs
+ * its lanes through the same group (patch_filter_lanes4). Uses r0-r8, r12 and
  * q0-q3, q6-q13, all saved by the caller.
  */
 .syntax unified
@@ -42,7 +43,7 @@
 .fpu neon
 .arm
 .text
-.global patch_filter
+.global patch_filter, patch_filter_lanes4
 
 /* A group's published vectors, in bytes (FILTER_VECTOR_* in eq.h). */
 .equ GROUP_BYTES, 416
@@ -385,9 +386,37 @@ patch_filter:
     ldr r4, [r0]
     cmp r4, #0
     bxeq lr
+    push {lr}
     ldr r5, =filter_current
     ldr r6, =filter_state
+    bl filter_group
+    add r4, r4, #GROUP_BYTES
+    add r5, r5, #CURRENT_BYTES
+    add r6, r6, #STATE_BYTES
+    vswp q4, q5
+    bl filter_group
+    vswp q4, q5
+    pop {pc}
+
+/* Four lanes in q4: r4 their published vectors, r5 current values, r6
+ * states. Keeps q5. */
+filter_group:
     FGROUP q4, 0
-    FGROUP q5, 1
     bx lr
+
+/* The voice pool's lanes (ext/voices.c), four at a time, in the channels'
+ * arithmetic: r0 the samples, r1 published vectors, r2 current values, r3
+ * states, laid out as one of the channels' groups. */
+patch_filter_lanes4:
+    push {r4-r8, r10, r12, lr}
+    vpush {d8-d15}
+    mov r10, r0
+    mov r4, r1
+    mov r5, r2
+    mov r6, r3
+    vld1.32 {d8-d9}, [r10]
+    bl filter_group
+    vst1.32 {d8-d9}, [r10]
+    vpop {d8-d15}
+    pop {r4-r8, r10, r12, pc}
 .ltorg

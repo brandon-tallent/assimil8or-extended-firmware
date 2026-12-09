@@ -104,6 +104,7 @@ typedef signed long long s64;
 /* FatFs directory scan (DIR and FILINFO with a caller long-name buffer). */
 #define DIR_BYTES                 0x40u
 #define FILINFO_BYTES             0x20u
+#define FILINFO_SIZE              0x00u
 #define FILINFO_ATTRIBUTE         0x08u
 #define FILINFO_SHORT_NAME        0x09u
 #define FILINFO_LONG_NAME         0x18u
@@ -155,7 +156,7 @@ static inline void put_u16(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
 #define BROWSE_PREFIX_BYTES       (3u + ACTIVE_FOLDER_BYTES)
 #define BROWSE_REQUEST            0xffffu /* in List folder's first index: an Open folder request */
 #define BROWSE_NAME_MAX           (REQUEST_BYTES - 3u)
-enum { BROWSE_STAY, BROWSE_HOME, BROWSE_ROOT, BROWSE_ENTER, BROWSE_UP, BROWSE_FIND };
+enum { BROWSE_STAY, BROWSE_HOME, BROWSE_ROOT, BROWSE_ENTER, BROWSE_UP, BROWSE_FIND, BROWSE_GO };
 #define FOLDER_ENTRY_IS_FOLDER    0xffu /* an entry's channel count */
 #define FILE_CHUNK_BYTES          4096u
 #define FILE_COLUMN_BYTES         (16u * FILE_CHUNK_BYTES) /* the most a file-peaks column reads */
@@ -166,6 +167,8 @@ struct wav_info { u32 frames, rate, data_offset; u8 channels, bytes_per_sample; 
 int wav_read_info(FIL *file, struct wav_info *info);
 void folder_init(void);
 void folder_changed(void);
+void card_cache_begin(void);
+void card_cache_end(void);
 u32 folder_list(u32 first, u32 limit, u8 *out, u32 room);
 u32 folder_browse(const u8 *p, u32 bytes, u8 *out, u32 *count);
 u32 folder_path(char *path, const u8 *name, u32 bytes);
@@ -244,6 +247,8 @@ extern u32 records_copied_count;
 void filter_record(u32 index, u8 *out);
 void filter_page_init(void);
 void timelock_page_init(void); /* timelock_page.c: the Time Lock page, after Pitch */
+void poly_page_init(void);     /* poly_page.c: the Poly page, after Zones */
+void load_meter_init(void);    /* load_meter.c: the load readout on Utilities */
 void filter_page_foreground(void);
 
 /* hits.c: Time Lock's hit detector, one job at a time, in steps, in the
@@ -273,6 +278,51 @@ u32 timelock_set(u32 channel, u32 zone, u32 field, s32 value, u8 *out, u32 *coun
 u32 grain_playing_channel(void); /* grains.c: PRESET_CHANNELS and above when off */
 u32 timelock_beat_q8(u32 channel); /* PRESET_CHANNELS: MIDI clock */
 
+/* direction.c: Ping-Pong loops and Reverse under CV, a channel at a time.
+ * Ping-Pong is a fourth Loop Mode and the CV inputs follow Off and On in
+ * Reverse; each channel keeps a flags byte and the Reverse CV input + 4 in
+ * the preset's extension bytes. */
+#define DIRECTION_EXTRAS_OFFSET   (EXTRAS_EXTENSION_BYTES - 2u * PRESET_CHANNELS)
+#define DIRECTION_ON              1u  /* a lane the hook looks after */
+#define DIRECTION_PING_PONG       2u
+enum { DIRECTION_FIELD_PING_PONG, DIRECTION_FIELD_INPUT, DIRECTION_FIELDS };
+void direction_init(void);
+void direction_foreground(void);
+s32 direction_get(u32 channel, u32 field);
+void direction_put(u32 channel, u32 field, s32 value);
+
+/* direction.c: a sample's reversed copies, as stock Reverse makes them; 0 when the heap is short. */
+u32 sample_build_reverse(u8 *sample);
+
+/* voices.c: Poly, the voice pool. A channel's voice mode is a byte in the
+ * preset's extension bytes, just before the direction bytes: one zone at a
+ * time, Poly, or Key (key_notes.c). */
+#define POLY_EXTRAS_OFFSET        (DIRECTION_EXTRAS_OFFSET - PRESET_CHANNELS)
+enum { VOICES_ONE, VOICES_POLY, VOICES_KEY };
+/* Key is built only with KEY_NOTES=1 (A8_KEY_NOTES=1 at build time); without
+ * it a Key byte plays as Off and the highest mode is Poly. */
+#ifndef KEY_NOTES
+#define KEY_NOTES 0
+#endif
+#define VOICES_MODE_LAST (KEY_NOTES ? VOICES_KEY : VOICES_POLY)
+u32 poly_get(u32 channel);
+u32 voices_mode(u32 channel);
+void poly_set(u32 channel, u32 mode);
+/* The MIDI channels the note assignment listens on: 8 for the Multi ones, else 1. */
+u32 voices_channels(void);
+int voices_route(const u8 *message, u32 *channel, u32 *zone, s32 *note);
+int pool_note(const u8 *message);
+void voices_init(void);
+void voices_foreground(void);
+extern u32 voices_bank_cycles; /* how long the pool's kernel bank took to build */
+
+/* key_notes.c: a channel set to Key plays the notes that arrive 8 MIDI
+ * channels above its own into the sidechains only. */
+#define KEY_CHANNEL_OFFSET        8u
+extern volatile u8 key_only;   /* a bit a master channel: its voice plays a key note */
+extern u8 key_channels;        /* a bit a master channel set to Key */
+void key_notes_foreground(void);
+
 /* resample.c: a channel's output recorded into one of its zones. */
 u32 resample_arm(u32 channel, u32 zone, u32 value, u32 sequence, u8 *out, u32 *count);
 u32 resample_set(u32 channel, u32 zone, u32 op, s32 value, u8 *out, u32 *count);
@@ -286,6 +336,10 @@ void resample_init(void);
 void stream_request(u32 sequence, const u8 *p, u32 bytes);
 void stream_foreground(void);
 void stream_init(void);
+
+/* sample_service.c */
+u32 sample_service_expected_bytes(const u8 *p, u32 bytes);
+u32 sample_service(const u8 *p, u8 *out, u32 *count);
 
 /* peaks.c */
 u32 zone_peaks(const u8 *p, u8 *out, u32 *count);

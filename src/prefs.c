@@ -34,6 +34,15 @@ void about_version_line(u32 *cursor, const char *text, u32 color, u32 align)
     ui_draw_text_line_at_cursor(copy, patch_version_text, color, align);
 }
 
+/* Utilities pages: the stock pass, then the extension's drawing. */
+void utilities_menu_service(u32 *task);
+void patch_utilities_page(u32 *task)
+{
+    utilities_menu_service(task);
+    void (*hook)(u32 *) = patch_utilities_hook;
+    if (hook) hook(task);
+}
+
 static const char high_contrast_label[] = "High Contrast:";
 static const char high_contrast_key[] = "HighContrast";
 

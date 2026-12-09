@@ -15,16 +15,30 @@
 static u32 state, reload;
 void (*volatile patch_grain_hook)(s32 *mix, const s32 *steps);
 s32 patch_grain_steps[AUDIO_CHANNELS], patch_grain_mix[AUDIO_CHANNELS];
+/* d26-d31 across the convolution stage (convolution.S), which uses them. */
+u32 patch_convolve_saved[12] __attribute__((aligned(16)));
+void (*volatile patch_direction_hook)(void);
+u8 patch_frame_gates[8];
+const char *(*volatile patch_label_hook)(u32 kind, const char *text, const char *title);
+void (*volatile patch_waveform_hook)(u32 *arguments);
+u8 patch_led_ping_pong;
+u32 patch_loop_window[2 * AUDIO_CHANNELS];
 const struct panel_page *volatile patch_panel_page;
 const struct panel_page *volatile patch_envelope_page;
 const struct panel_page *volatile patch_pitch_page;
 const struct panel_page *volatile patch_mix_page;
+const struct panel_page *volatile patch_zones_page;
 void (*volatile patch_channel_fx_hook)(s32 *channels);
 void (*volatile patch_mix_fx_hook)(s32 *mix);
 s32 patch_mix_frame[4];
 s32 patch_input_frame[2];
 s32 patch_fader_out[AUDIO_CHANNELS];
 void (*volatile patch_record_copied)(void *to, const void *from, u32 bytes);
+void (*volatile patch_utilities_hook)(u32 *task);
+void (*volatile patch_voice_hook)(s32 *sum);
+int (*volatile patch_note_hook)(const u8 *message);
+u8 (*volatile patch_status_hook)(const u8 *receiver, u8 status, u8 kept);
+s32 patch_voice_sum[AUDIO_CHANNELS] __attribute__((aligned(16)));
 static struct extension_header *loaded;
 
 int extension_persist(u8 *image, u32 bytes, u32 crc);
@@ -122,13 +136,22 @@ void extension_foreground_poll(void)
     u32 irq = cpu_irq_save();
     loaded = 0; /* panel commands see no extension while it is replaced */
     patch_grain_hook = 0; /* no audio or panel IRQ is inside it while IRQs are masked */
+    patch_direction_hook = 0;
+    patch_label_hook = 0;
+    patch_waveform_hook = 0;
+    patch_led_ping_pong = 0;
     patch_panel_page = 0;
     patch_envelope_page = 0;
     patch_pitch_page = 0;
     patch_mix_page = 0;
+    patch_zones_page = 0;
     patch_channel_fx_hook = 0;
     patch_mix_fx_hook = 0;
     patch_record_copied = 0;
+    patch_utilities_hook = 0;
+    patch_voice_hook = 0;
+    patch_note_hook = 0;
+    patch_status_hook = 0;
     cpu_irq_restore(irq);
     reload = 0;
     state = load();
@@ -140,7 +163,7 @@ int extension_missing(void) { return state == EXTENSION_MISSING; }
 
 int extension_command(u32 command, u32 sequence, const u8 *payload, u32 bytes)
 {
-    if (command < CMD_EXTENSION_FIRST || command > CMD_EXTENSION_LAST) return 0;
+    if ((command < CMD_EXTENSION_FIRST || command > CMD_EXTENSION_LAST) && command != CMD_SAMPLE_SERVICE) return 0;
     if (loaded) loaded->command(command, sequence, payload, bytes);
     else reply(command, sequence, reload ? BUSY : BAD_COMMAND, 0, 0);
     return 1;

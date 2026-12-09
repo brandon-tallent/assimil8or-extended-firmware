@@ -19,11 +19,11 @@ missing decision materially affects the result. Read-only reviews and
 diagnoses end with findings unless implementation is requested.
 
 Validate external data at its entry point and trust internal callers. Keep
-the stock-software hash, the overlay bounds, the hook and splice checks, and
-the result hashes intact. A patch may only fill the overlay region, replace
-the listed instructions with branches into it, and copy the listed stock
-ranges. Delete dead code with its build entries. Do not add durable tests
-for new work; use existing checks and focused temporary experiments.
+the stock-software hash, the overlay bounds, the hook checks, and the result
+hashes intact. A patch may only fill the overlay region and replace the
+listed instructions with branches into it. Delete dead code with its build
+entries. Do not add durable tests for new work; use existing checks and
+focused temporary experiments.
 
 `PROTOCOL.md` and `PRESET_FORMAT.md` are contracts other people's editors
 depend on. Change a message or a preset line only by adding to it, and

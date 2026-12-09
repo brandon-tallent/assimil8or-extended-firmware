@@ -155,6 +155,22 @@ patch_channel_eq:
     cmp r9, #0
     subne r9, r9, #1
     strne r9, [r12, #8]
+    /* Poly's voices join their channels after the EQ, before the update
+     * fade and the compressor; the hook leaves them in patch_voice_sum. */
+    ldr r12, =patch_voice_hook
+    ldr r12, [r12]
+    cmp r12, #0
+    beq .Lpool_done
+    ldr r0, =patch_voice_sum
+    mov r4, sp
+    bic sp, sp, #7
+    blx r12
+    mov sp, r4
+    ldr r3, =patch_voice_sum
+    vld1.32 {d0-d3}, [r3]
+    vqadd.s32 q4, q4, q0
+    vqadd.s32 q5, q5, q1
+.Lpool_done:
     /* Update mode fade (update.c): scale all eight channels by the current
      * gain and move it one step toward its target. */
     ldr r3, =patch_output_gain

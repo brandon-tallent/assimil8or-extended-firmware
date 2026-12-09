@@ -29,7 +29,7 @@ static struct {
     u32 saving, save_index;
 } job;
 
-static void init(void) { memset(&job, 0, sizeof(job)); folder_init(); stream_init(); audition_init(); grains_init(); filter_page_init(); timelock_page_init(); mix_fx_init(); mix_page_init(); resample_init(); timelock_init(); records_init(); }
+static void init(void) { memset(&job, 0, sizeof(job)); folder_init(); stream_init(); audition_init(); grains_init(); filter_page_init(); timelock_page_init(); poly_page_init(); mix_fx_init(); mix_page_init(); resample_init(); timelock_init(); records_init(); direction_init(); load_meter_init(); voices_init(); }
 static int busy(void) { return job.command != 0; }
 
 /* EDIT_SET with this sequence, which no request uses, is automation. */
@@ -80,6 +80,8 @@ struct parameter { u16 offset; u8 bytes, zone; s32 low, high; };
 #define SET_MIX_STATE 51u
 #define SET_TIME_LOCK 52u        /* timelock.c: on/off, its counters, tempo, Speed, clock input and pulses, Beats */
 #define SET_TIME_LOCK_LAST 58u
+#define SET_DIRECTION 59u        /* direction.c: Ping-Pong, Reverse CV input, Reverse at */
+#define SET_POLY 61u             /* voices.c: 0 Off, 1 Poly, 2 Key; a Stereo/Right channel's is its master's */
 #define ZONE_FIRST 64u
 /* Channel/zone EQ: the zone byte names a zone, or EQ_SLOT_CHANNEL. A zone
  * that follows its channel copies the channel EQ on its first edit, as the
@@ -291,6 +293,20 @@ static u32 set_parameter(const u8 *p, u8 *out, u32 *count)
     if (p[2] >= SET_GRAIN_FIRST + GRAIN_SET_SLIDE) return grain_set(channel, p[2] - SET_GRAIN_FIRST, (s32)get_u32(p + 3), out, count);
     if (p[2] >= SET_RESAMPLE_FIRST) return resample_set(channel, zone, p[2] - SET_RESAMPLE_FIRST, (s32)get_u32(p + 3), out, count);
     if (p[2] >= SET_GRAIN_FIRST) return grain_set(channel, p[2] - SET_GRAIN_FIRST, (s32)get_u32(p + 3), out, count);
+    if (channel < PRESET_CHANNELS && p[2] >= SET_DIRECTION && p[2] < SET_DIRECTION + DIRECTION_FIELDS) {
+        direction_put(channel, p[2] - SET_DIRECTION, (s32)get_u32(p + 3));
+        put_u32(out, (u32)direction_get(channel, p[2] - SET_DIRECTION));
+        *count = 4;
+        return OK;
+    }
+    if (channel < PRESET_CHANNELS && p[2] == SET_POLY) {
+        u32 master = channel && channel_record(channel)[CHANNEL_MODE] == CHANNEL_MODE_STEREO_RIGHT ? channel - 1u : channel;
+        if (get_u32(p + 3) > VOICES_MODE_LAST) return BAD_RANGE;
+        poly_set(master, get_u32(p + 3));
+        put_u32(out, voices_mode(master));
+        *count = 4;
+        return OK;
+    }
     if (p[2] >= SET_TIME_LOCK && p[2] <= SET_TIME_LOCK_LAST)
         return timelock_set(channel, zone, p[2] - SET_TIME_LOCK, (s32)get_u32(p + 3), out, count);
     if (p[2] >= SET_FILTER_FIRST && p[2] < SET_FILTER_FIRST + SET_FILTER_IDS) {
@@ -541,9 +557,12 @@ static u32 assign_sample(const u8 *p, u32 bytes, u8 *out, u32 *count)
     memcpy(name, p + 2, length); name[length] = 0;
     for (u32 i = 0; i < length; ++i) if ((u8)name[i] < ' ' || name[i] == '/' || name[i] == '\\' || name[i] == ':') return BAD_RANGE;
     prefix[0] = 0;
-    if (p[1] & ASSIGN_BROWSED && (status = browse_source(p + 2, length, prefix, path)) != OK) return status;
-    if (p[1] & ASSIGN_AUDITION) channel_stop(channel);
-    status = zone_assign(channel, zone, name, 0, prefix[0] ? prefix : 0, path, &frames);
+    /* The choice and the loader each open the file by name. */
+    card_cache_begin();
+    status = p[1] & ASSIGN_BROWSED ? browse_source(p + 2, length, prefix, path) : OK;
+    if (status == OK && p[1] & ASSIGN_AUDITION) channel_stop(channel);
+    if (status == OK) status = zone_assign(channel, zone, name, 0, prefix[0] ? prefix : 0, path, &frames);
+    card_cache_end();
     if (status != OK) return status;
     if (p[1] & ASSIGN_AUDITION) (void)audition_arm(channel, zone);
     put_u32(out, frames);
@@ -649,7 +668,10 @@ static u32 summary(u8 *out, u32 *count)
     for (u32 c = 0; c < PRESET_CHANNELS; ++c) out[at++] = time_lock_channels[c];
     /* The mix effects' settings in effect. */
     put_u32(out + at, ~crc32_update(~0u, mix_now(), sizeof(struct mix_settings)));
-    *count = at + 4;
+    at += 4;
+    /* Each channel's voice mode: 0 Off, 1 Poly, 2 Key. */
+    for (u32 c = 0; c < PRESET_CHANNELS; ++c) out[at++] = (u8)voices_mode(c);
+    *count = at;
     return OK;
 }
 
@@ -725,6 +747,7 @@ static u32 expected_bytes(u32 command, u32 bytes)
     case EDIT_EXPLODE: return bytes >= 3 ? bytes : 3;
     case EDIT_FILE_PEAKS: return bytes >= 10 ? bytes : 10;
     case EDIT_STOP: return bytes == 2 ? 2 : 1;
+    case CMD_SAMPLE_SERVICE: return sample_service_expected_bytes(job.payload, bytes);
     }
     return ~0u;
 }
@@ -738,6 +761,8 @@ static void foreground(void)
     filter_page_foreground();
     slice_maps_foreground();
     timelock_foreground();
+    direction_foreground();
+    voices_foreground();
     mix_fx_foreground();
     u32 command = job.command;
     if (!command) { automate_foreground(); return; }
@@ -777,6 +802,7 @@ static void foreground(void)
     if (command == EDIT_SAMPLE) { status = sample_info(p, out, &count); goto done; }
     if (command == EDIT_SUMMARY) { status = summary(out, &count); goto done; }
     if (command == EDIT_STOP) { status = stop_channel(p, job.bytes); goto done; }
+    if (command == CMD_SAMPLE_SERVICE) { status = sample_service(p, out, &count); goto done; }
     /* What is sounding and what a take is doing are read while a take
      * holds storage. */
     if (command == EDIT_SET && (p[2] == SET_GRAIN_FIRST + GRAIN_SET_STATUS || p[2] == SET_GRAIN_FIRST + GRAIN_SET_VIEW ||

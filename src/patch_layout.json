@@ -68,6 +68,12 @@
    "site": "cdisplay_task_service"
   },
   {
+   "address": "0x8005b324",
+   "instruction": "b",
+   "target": "patch_dmtimer3_entry",
+   "site": "dmtimer3_task_exec_dispatch"
+  },
+  {
    "address": "0x80005898",
    "instruction": "b",
    "target": "display_glyph_hook",
@@ -242,6 +248,24 @@
    "site": "audio_advance_channel_playheads"
   },
   {
+   "address": "0x80001668",
+   "instruction": "b",
+   "target": "patch_loop_capture",
+   "site": "audio_finalize_playheads_and_edges"
+  },
+  {
+   "address": "0x80037a24",
+   "instruction": "b",
+   "target": "patch_waveform_entry",
+   "site": "ui_draw_sample_waveform_overview"
+  },
+  {
+   "address": "0x8003a8a0",
+   "instruction": "b",
+   "target": "patch_loop_two_led",
+   "site": "panel_service_loop_two_led_mode"
+  },
+  {
    "address": "0x800011e4",
    "instruction": "b",
    "target": "patch_resample_frame",
@@ -250,8 +274,20 @@
   {
    "address": "0x800018d0",
    "instruction": "b",
-   "target": "patch_audio_convolve_channel_0",
+   "target": "patch_convolve_0_to_3",
    "site": "audio_convolve_channel_0"
+  },
+  {
+   "address": "0x80001bf8",
+   "instruction": "b",
+   "target": "patch_convolve_4_to_7",
+   "site": "audio_convolve_channel_4"
+  },
+  {
+   "address": "0x80001f1c",
+   "instruction": "b",
+   "target": "patch_grain_mix_stage",
+   "site": "audio_apply_channel_bit_depth"
   },
   {
    "address": "0x800023c4",
@@ -284,6 +320,24 @@
    "site": "ui_render_channel_pan_mix_page"
   },
   {
+   "address": "0x80017454",
+   "instruction": "b",
+   "target": "zones_panel_entry",
+   "site": "zone_editor_zones_page_rebuild"
+  },
+  {
+   "address": "0x800269e0",
+   "instruction": "b",
+   "target": "zones_panel_render",
+   "site": "ui_render_zone_editor_zones_page"
+  },
+  {
+   "address": "0x80034218",
+   "instruction": "b",
+   "target": "zones_knob_hook",
+   "site": "zone_editor_zones_parameter_set_normalized"
+  },
+  {
    "address": "0x8006514c",
    "instruction": "bl",
    "target": "patch_startup",
@@ -312,6 +366,12 @@
    "instruction": "bl",
    "target": "about_version_line",
    "site": "call of ui_draw_text_line_at_cursor"
+  },
+  {
+   "address": "0x8002fac4",
+   "instruction": "bl",
+   "target": "patch_utilities_page",
+   "site": "call of utilities_menu_service"
   },
   {
    "address": "0x80006e20",
@@ -452,10 +512,46 @@
    "site": "call of memcpy"
   },
   {
+   "address": "0x80021418",
+   "instruction": "bl",
+   "target": "patch_label_reverse",
+   "site": "call of ui_draw_proportional_text"
+  },
+  {
+   "address": "0x80020d2c",
+   "instruction": "bl",
+   "target": "patch_label_reverse_popup",
+   "site": "call of ui_render_parameter_row"
+  },
+  {
+   "address": "0x80022278",
+   "instruction": "bl",
+   "target": "patch_label_loop",
+   "site": "call of ui_draw_proportional_text"
+  },
+  {
+   "address": "0x80021b04",
+   "instruction": "bl",
+   "target": "patch_label_loop_popup",
+   "site": "call of ui_render_parameter_row"
+  },
+  {
    "address": "0x800000fc",
    "instruction": "b",
    "target": "patch_reset_hook",
    "site": "reset entry: mask INTC, trial trace"
+  },
+  {
+   "address": "0x80067848",
+   "instruction": "b",
+   "target": "patch_encoder_read",
+   "site": "audio interrupt: one GPIO1 read for both encoder phases"
+  },
+  {
+   "address": "0x8003a25c",
+   "instruction": "b",
+   "target": "patch_pressure_gate",
+   "site": "panel task: sample memory estimate once in 64 ticks"
   },
   {
    "address": "0x8000029c",
@@ -654,92 +750,6 @@
    "instruction": "beq",
    "target": "patch_foreground_hook",
    "site": "completed foreground pass"
-  }
- ],
- "splices": [
-  {
-   "target": "patch_audio_convolve_channel_0",
-   "end": "patch_audio_convolve_end",
-   "parts": [
-    {
-     "stock": [
-      "0x800018d0",
-      48
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001900",
-      196
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x800019c4",
-      196
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001a88",
-      192
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001b48",
-      216
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001c20",
-      192
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001ce0",
-      196
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001da4",
-      192
-     ]
-    },
-    {
-     "insert": "preload"
-    },
-    {
-     "stock": [
-      "0x80001e64",
-      184
-     ]
-    }
-   ]
   }
  ]
 }

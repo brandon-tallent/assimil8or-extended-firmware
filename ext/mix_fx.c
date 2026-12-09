@@ -106,8 +106,9 @@ struct comp_coef { u32 slope, attack, release; s32 threshold, makeup, mix_q15; u
 static u16 drive_curve[MIX_CHANNELS + 1][DRIVE_STEPS + 1];
 static u8 drive_built[MIX_CHANNELS + 1];
 
-static s16 reverb_ram[REVERB_WORDS];
-static s16 delay_ram[2][DELAY_WORDS];
+/* The delay and reverb memory sit in a fixed region outside the image (ext.ld), zeroed at init. */
+static s16 reverb_ram[REVERB_WORDS] __attribute__((section(".mix_ram")));
+static s16 delay_ram[2][DELAY_WORDS] __attribute__((section(".mix_ram")));
 static u32 reverb_base;
 static u16 line_start[INPUT_TAPE + 1]; /* each line's write offset */
 static u16 allpass_start[ALLPASSES];
@@ -118,6 +119,11 @@ static s32 reverb_level_q15, delay_level_q15;
 static s32 send_reverb, send_delay;   /* this frame's sends, Q31, from the channel hook */
 /* Sidechain sources this frame, as MIX_KEY_* numbers: the channels before their compressors, the input. */
 static s32 keys[MIX_KEY_INPUT + 1];
+/* Reverb and delay stop once silent: no input, and every value written
+ * within QUIET_LSB of zero for a pass through their memory. Input wakes them. */
+#define QUIET_LSB          2
+static u32 reverb_quiet, delay_quiet;   /* ticks or frames quiet so far */
+static u8 reverb_idle, delay_idle;
 static struct comp_coef coef[MIX_CHANNELS + 1];
 static struct comp_state state[MIX_CHANNELS + 1];
 static u32 delay_write, delay_q8[2], delay_target_q8;
@@ -284,6 +290,33 @@ static u16 gated_allpass_start[GATED_ALLPASSES], gated_tape_start;
 static s32 gated_lp;
 
 #define CLEAR_WORDS       1024u    /* a changed algorithm clears its memory this much a tick */
+
+/* The cells a tick reads and writes, as offsets from the base: the channel
+ * hook asks for their lines ahead of the mix hook's tick, since the
+ * renderer evicts them between frames. */
+#define REVERB_READS_MAX  64u
+static u16 reverb_reads[REVERB_READS_MAX];
+static u32 reverb_read_count;
+static void reverb_reads_build(u32 algo)
+{
+    u32 n = 0;
+    u32 net = algos[algo < MIX_ALGOS ? algo : 1u].net;
+    if (net == NET_HALL) {
+        reverb_reads[n++] = line_start[INPUT_TAPE];
+        reverb_reads[n++] = (u16)(line_start[INPUT_TAPE] + PREDELAY);
+        for (u32 i = 0; i < ALLPASSES; ++i) { reverb_reads[n++] = allpass_start[i]; reverb_reads[n++] = (u16)(allpass_start[i] + allpass_len[i]); }
+        for (u32 i = 0; i < COMBS; ++i) { reverb_reads[n++] = line_start[i]; reverb_reads[n++] = (u16)(line_start[i] + comb_len[i]); }
+        for (u32 side = 0; side < 2; ++side)
+            for (u32 t = 0; t < tap_count[side]; ++t) reverb_reads[n++] = (u16)(line_start[taps[side][t].line] + taps[side][t].delay);
+    } else if (net != NET_NONE) {
+        for (u32 i = 0; i < GATED_ALLPASSES; ++i) { reverb_reads[n++] = gated_allpass_start[i]; reverb_reads[n++] = (u16)(gated_allpass_start[i] + gated_allpass_len[i]); }
+        reverb_reads[n++] = gated_tape_start;
+        for (u32 side = 0; side < 2; ++side)
+            for (u32 t = 0; t < GATED_TAPS; ++t) reverb_reads[n++] = (u16)(gated_tape_start + ((gated_delay[side][t] * gated_scale_q8) >> 8));
+    }
+    reverb_read_count = n;
+}
+_Static_assert(2u + 2u * ALLPASSES + 2u * COMBS + 2u * (LATE_TAPS + EARLY_TAPS) <= REVERB_READS_MAX, "reverb reads");
 
 static void reverb_layout(void)
 {
@@ -453,7 +486,9 @@ static inline s32 soft_clip(s32 v) /* Q15 in, Q15 out within +-1 */
 
 /* The delay's beat in Q8 frames from its Tempo: MIDI clock and channels
  * through Time Lock's clocks, else the set BPM. */
+static void channel_frame(s32 *ch); static void mix_frame(s32 *frame);
 static void drives_foreground(void);
+static void hooks_foreground(void);
 void mix_fx_foreground(void)
 {
     /* A preset load or a channel copy changed the settings. */
@@ -463,6 +498,7 @@ void mix_fx_foreground(void)
         mix_fx_update();
     }
     drives_foreground();
+    hooks_foreground();
     u32 tempo = mix_now()->delay_tempo;
     if (tempo >= MIX_TEMPO_BPM) { beat_q8 = 0; return; }
     beat_q8 = timelock_beat_q8(tempo == MIX_TEMPO_MIDI ? PRESET_CHANNELS : tempo - MIX_TEMPO_CHANNEL);
@@ -526,6 +562,9 @@ static volatile u32 dirty;
 static u32 comps_pending;          /* compressors whose coefficients are due, one a frame */
 static s32 send_input[MIX_CHANNELS][MIX_SEND_ROUTES], bus_input[MIX_BUS_ROUTES]; /* CV inputs, -1: none */
 static s32 send_now[MIX_CHANNELS][MIX_SEND_ROUTES];  /* Q15, gliding */
+static s32 send_target[MIX_CHANNELS][MIX_SEND_ROUTES]; /* Q15, of sends without a CV route */
+static u8 keyed;                   /* a compressor is on: the sidechain keys are wanted */
+static u8 bus_cv;                  /* a reverb or delay setting follows CV */
 static s32 reverb_level_target, delay_level_target, feedback_target;
 static u32 decay_now, damp_now;
 
@@ -548,17 +587,35 @@ static void settings_changed(void)
     for (u32 c = 0; c < MIX_CHANNELS; ++c)
         for (u32 n = 0; n < MIX_SEND_ROUTES; ++n)
             send_input[c][n] = mix_now()->send_route[c][n].amount ? eq_cv_input(mix_now()->send_route[c][n].source, c) : -1;
-    for (u32 n = 0; n < MIX_BUS_ROUTES; ++n)
+    bus_cv = 0;
+    for (u32 n = 0; n < MIX_BUS_ROUTES; ++n) {
         bus_input[n] = mix_now()->bus_route[n].amount ? eq_cv_input(mix_now()->bus_route[n].source, 0) : -1;
+        bus_cv |= bus_input[n] >= 0;
+    }
     comps_pending = (1u << (MIX_CHANNELS + 1)) - 1u;
 }
 
 /* The mix settings as their routes move them now. */
 static u8 pair_right[MIX_CHANNELS];   /* a channel in Stereo/Right mode */
+static void pairs(void)
+{
+    for (u32 c = 1; c < MIX_CHANNELS; ++c) pair_right[c] = channel_record(c)[CHANNEL_MODE] == CHANNEL_MODE_STEREO_RIGHT;
+}
+static void keys_wanted(void)
+{
+    u32 any = 0;
+    for (u32 c = 0; c <= MIX_CHANNELS; ++c) any |= coef[c].on;
+    keyed = (u8)any;
+}
 static void control(void)
 {
     const struct mix_settings *m = mix_now();
-    for (u32 c = 1; c < MIX_CHANNELS; ++c) pair_right[c] = channel_record(c)[CHANNEL_MODE] == CHANNEL_MODE_STEREO_RIGHT;
+    pairs();
+    keys_wanted();
+    for (u32 c = 0; c < MIX_CHANNELS; ++c) {
+        send_target[c][MIX_ROUTE_REVERB_SEND] = (s32)(m->reverb_send[c] <= MIX_PERCENT_MAX ? m->reverb_send[c] : MIX_PERCENT_MAX) * PERCENT_Q15;
+        send_target[c][MIX_ROUTE_DELAY_SEND] = (s32)(m->delay_send[c] <= MIX_PERCENT_MAX ? m->delay_send[c] : MIX_PERCENT_MAX) * PERCENT_Q15;
+    }
     const struct mix_route *r = m->bus_route;
     u32 decay = (u32)routed(m->reverb_decay, &r[MIX_ROUTE_REVERB_DECAY], bus_input[MIX_ROUTE_REVERB_DECAY], MIX_DECAY_MIN, MIX_DECAY_MAX);
     u32 damp = (u32)routed(m->reverb_damp, &r[MIX_ROUTE_REVERB_DAMP], bus_input[MIX_ROUTE_REVERB_DAMP], 0, MIX_PERCENT_MAX);
@@ -577,15 +634,19 @@ static void control(void)
     gated_scale_q8 = decay * GATE_MS_PER_TENTH * 256u / GATE_BASE_MS;
     u32 division = (u32)routed(m->delay_division, &r[MIX_ROUTE_DELAY_TIME], bus_input[MIX_ROUTE_DELAY_TIME], 0, MIX_DIVISIONS - 1);
     if (division != division_now) { division_now = division; delay_target(); }
+    reverb_reads_build(m->reverb_algo);
 }
 
 /* ---- the hooks ---- */
 
 /* A channel's drive, compressor and mix; a Stereo/Right pair shares its
  * master's settings and one detector. */
+u8 mix_bypass;   /* a bit a channel */
+
 static void compress_channels(s32 *ch, u32 c, u32 pair)
 {
     const struct comp_coef *k = &coef[c];
+    if (mix_bypass & (1u << c)) { state[c].gr = 0; return; }
     if (!k->on && !k->drive) return;
     u32 n = pair ? 2u : 1u, driven = k->drive && drive_built[c] == k->drive + 1u;
     s32 x[2];
@@ -604,23 +665,50 @@ static void compress_channels(s32 *ch, u32 c, u32 pair)
     for (u32 i = 0; i < n; ++i) ch[c + i] = blend(ch[c + i], apply(x[i], g), k->mix_q15);
 }
 
+/* Key notes (key_notes.c): a channel playing one fades out of the outputs
+ * and sends after the sidechains take it, and back in for any other note. */
+#define KEY_FADE_SHIFT 6u
+#define KEY_FADE_FRAMES (1u << KEY_FADE_SHIFT)
+static u8 key_level[MIX_CHANNELS];   /* 0 silent to KEY_FADE_FRAMES heard */
+
+static void key_gate(s32 *ch)
+{
+    u32 only = key_only;
+    for (u32 c = 0; c < MIX_CHANNELS; ++c) {
+        if (pair_right[c]) continue;
+        u32 level = key_level[c];
+        if ((only >> c) & 1u) { if (level) --level; }
+        else if (level < KEY_FADE_FRAMES) ++level;
+        key_level[c] = (u8)level;
+        if (level == KEY_FADE_FRAMES) continue;
+        u32 n = c + 1 < MIX_CHANNELS && pair_right[c + 1] ? 2u : 1u;
+        for (u32 i = 0; i < n; ++i) ch[c + i] = (s32)(((s64)ch[c + i] * level) >> KEY_FADE_SHIFT);
+    }
+}
+
 static void channel_frame(s32 *ch)
 {
-    for (u32 c = 0; c < MIX_CHANNELS; ++c) keys[1 + c] = ch[c];
-    /* The Sample input as a sidechain: the larger side. */
-    s32 l = patch_input_frame[0], r = patch_input_frame[1];
-    l = l < 0 ? -(l + 1) : l; r = r < 0 ? -(r + 1) : r;
-    keys[MIX_KEY_INPUT] = l > r ? l : r;
+    if (!reverb_idle && phase != 2)
+        for (u32 i = 0; i < reverb_read_count; ++i) __builtin_prefetch(&reverb_ram[(reverb_base + reverb_reads[i]) & REVERB_MASK]);
+    if (keyed) {
+        for (u32 c = 0; c < MIX_CHANNELS; ++c) keys[1 + c] = ch[c];
+        /* The Sample input as a sidechain: the larger side. */
+        s32 l = patch_input_frame[0], r = patch_input_frame[1];
+        l = l < 0 ? -(l + 1) : l; r = r < 0 ? -(r + 1) : r;
+        keys[MIX_KEY_INPUT] = l > r ? l : r;
+    }
+    if (key_channels) key_gate(ch);
     for (u32 c = 0; c < MIX_CHANNELS; ++c) {
         if (pair_right[c]) continue;
         u32 pair = c + 1 < MIX_CHANNELS && pair_right[c + 1];
         compress_channels(ch, c, pair);
-        const struct mix_route *route = mix_now()->send_route[c];
         s32 *now = send_now[c];
-        now[MIX_ROUTE_REVERB_SEND] = glide(now[MIX_ROUTE_REVERB_SEND], routed(mix_now()->reverb_send[c], &route[MIX_ROUTE_REVERB_SEND],
-            send_input[c][MIX_ROUTE_REVERB_SEND], 0, MIX_PERCENT_MAX) * PERCENT_Q15);
-        now[MIX_ROUTE_DELAY_SEND] = glide(now[MIX_ROUTE_DELAY_SEND], routed(mix_now()->delay_send[c], &route[MIX_ROUTE_DELAY_SEND],
-            send_input[c][MIX_ROUTE_DELAY_SEND], 0, MIX_PERCENT_MAX) * PERCENT_Q15);
+        for (u32 n = 0; n < MIX_SEND_ROUTES; ++n) {
+            s32 target = mix_bypass & (1u << c) ? 0 : send_input[c][n] < 0 ? send_target[c][n] :
+                routed(n == MIX_ROUTE_REVERB_SEND ? mix_now()->reverb_send[c] : mix_now()->delay_send[c],
+                       &mix_now()->send_route[c][n], send_input[c][n], 0, MIX_PERCENT_MAX) * PERCENT_Q15;
+            if (now[n] != target) now[n] = glide(now[n], target);
+        }
     }
 }
 
@@ -633,6 +721,7 @@ static void sends_frame(void)
     s64 rev = 0, dly = 0;
     for (u32 c = 0; c < MIX_CHANNELS; ++c) {
         if (pair_right[c]) continue;
+        if (!send_now[c][MIX_ROUTE_REVERB_SEND] && !send_now[c][MIX_ROUTE_DELAY_SEND]) continue;
         const s32 *from = m->send_pre[c] ? patch_channel_out : patch_fader_out;
         s64 in = (s64)from[c] + (c + 1 < MIX_CHANNELS && pair_right[c + 1] ? from[c + 1] : 0);
         rev += in * send_now[c][MIX_ROUTE_REVERB_SEND];
@@ -648,12 +737,14 @@ static void mix_frame(s32 *frame)
     s32 mix[2] = {sat32((s64)frame[2] - frame[0]), sat32((s64)frame[3] - frame[1])};
     ++frames;
     sends_frame();
+    /* Settings without CV change only with an edit; Stereo/Right pairs can change on the stock pages. */
     if (dirty) { dirty = 0; settings_changed(); control(); }
-    else if (!(frames & CONTROL_MASK)) control();
+    else if (!(frames & CONTROL_MASK)) { if (bus_cv) control(); else pairs(); }
     if (comps_pending) {
         u32 c = (u32)__builtin_ctz(comps_pending);
         comps_pending &= comps_pending - 1u;
         comp_coef_set(&coef[c], c < MIX_CHANNELS ? &mix_now()->comp[c] : &mix_now()->master);
+        keys_wanted();
     }
     if (!(frames & DELAY_RETARGET_MASK)) delay_target();
     reverb_level_q15 = glide(reverb_level_q15, reverb_level_target);
@@ -661,37 +752,55 @@ static void mix_frame(s32 *frame)
     feedback_q15 = glide(feedback_q15, feedback_target);
 
     /* Reverb at 32 kHz: two ticks every three frames. */
-    for (u32 i = MIX_DOWN_TAPS - 1; i; --i) down_hist[i] = down_hist[i - 1];
-    down_hist[0] = send_reverb >> 16;
-    if (phase != 2) {
-        s32 acc = 0;
-        for (u32 i = 0; i < MIX_DOWN_TAPS; ++i) acc += down_hist[i] * mix_down_fir[phase][i];
-        s32 l, r;
-        reverb_tick(sat16(acc >> 15), &l, &r);
-        for (u32 i = MIX_UP_TAPS - 1; i; --i) { up_hist[0][i] = up_hist[0][i - 1]; up_hist[1][i] = up_hist[1][i - 1]; }
-        up_hist[0][0] = l; up_hist[1][0] = r;
-    }
     s32 wet[2] = {0, 0};
-    for (u32 i = 0; i < MIX_UP_TAPS; ++i) { wet[0] += up_hist[0][i] * mix_up_fir[phase][i]; wet[1] += up_hist[1][i] * mix_up_fir[phase][i]; }
+    if (send_reverb >> 16) reverb_idle = 0;
+    /* An idle reverb's memory is silent already: a new algorithm needs no clearing. */
+    else if (reverb_idle) algo_now = mix_now()->reverb_algo < MIX_ALGOS ? mix_now()->reverb_algo : 1u;
+    if (!reverb_idle) {
+        for (u32 i = MIX_DOWN_TAPS - 1; i; --i) down_hist[i] = down_hist[i - 1];
+        down_hist[0] = send_reverb >> 16;
+        if (phase != 2) {
+            s32 acc = 0;
+            for (u32 i = 0; i < MIX_DOWN_TAPS; ++i) acc += down_hist[i] * mix_down_fir[phase][i];
+            s32 l, r, in = sat16(acc >> 15);
+            reverb_tick(in, &l, &r);
+            for (u32 i = MIX_UP_TAPS - 1; i; --i) { up_hist[0][i] = up_hist[0][i - 1]; up_hist[1][i] = up_hist[1][i - 1]; }
+            up_hist[0][0] = l; up_hist[1][0] = r;
+            if (in || l > QUIET_LSB || l < -QUIET_LSB || r > QUIET_LSB || r < -QUIET_LSB) reverb_quiet = 0;
+            else if (++reverb_quiet >= REVERB_WORDS) {
+                reverb_idle = 1; reverb_quiet = 0;
+                memset(down_hist, 0, sizeof(down_hist)); memset(up_hist, 0, sizeof(up_hist));
+                for (u32 i = 0; i < COMBS; ++i) comb_lp[i] = 0;
+                gated_lp = 0;
+            }
+        }
+        for (u32 i = 0; i < MIX_UP_TAPS; ++i) { wet[0] += up_hist[0][i] * mix_up_fir[phase][i]; wet[1] += up_hist[1][i] * mix_up_fir[phase][i]; }
+    }
     phase = phase == 2 ? 0 : phase + 1;
 
     /* Ping-pong delay: the send enters the left line, each line feeds the other. */
     u32 target = delay_target_q8;
     for (u32 s = 0; s < 2; ++s) delay_q8[s] += (u32)((s32)(target - delay_q8[s]) >> DELAY_GLIDE_SHIFT);
     /* Each repeat, the first too, passes the low and high cut. */
-    s32 echo[2];
-    for (u32 s = 0; s < 2; ++s) {
-        s32 v = delay_read(s);
-        high_state[s] += ((v - high_state[s]) * high_coef) >> 15;
-        v = high_state[s];
-        low_state[s] += ((v - low_state[s]) * low_coef) >> 15;
-        echo[s] = v - low_state[s];
+    s32 echo[2] = {0, 0};
+    if (send_delay >> 17) delay_idle = 0;
+    if (!delay_idle) {
+        for (u32 s = 0; s < 2; ++s) {
+            s32 v = delay_read(s);
+            high_state[s] += ((v - high_state[s]) * high_coef) >> 15;
+            v = high_state[s];
+            low_state[s] += ((v - low_state[s]) * low_coef) >> 15;
+            echo[s] = v - low_state[s];
+        }
+        s32 into_left = (send_delay >> 17) + ((echo[1] * feedback_q15) >> 15);
+        s32 into_right = (echo[0] * feedback_q15) >> 15;
+        s32 ql = soft_clip(into_left), qr = soft_clip(into_right);
+        delay_ram[0][delay_write & DELAY_MASK] = (s16)ql;
+        delay_ram[1][delay_write & DELAY_MASK] = (s16)qr;
+        delay_write = (delay_write + 1u) & DELAY_MASK;
+        if (ql > QUIET_LSB || ql < -QUIET_LSB || qr > QUIET_LSB || qr < -QUIET_LSB) delay_quiet = 0;
+        else if (++delay_quiet >= DELAY_WORDS) { delay_idle = 1; delay_quiet = 0; high_state[0] = high_state[1] = low_state[0] = low_state[1] = 0; }
     }
-    s32 into_left = (send_delay >> 17) + ((echo[1] * feedback_q15) >> 15);
-    s32 into_right = (echo[0] * feedback_q15) >> 15;
-    delay_ram[0][delay_write & DELAY_MASK] = (s16)soft_clip(into_left);
-    delay_ram[1][delay_write & DELAY_MASK] = (s16)soft_clip(into_right);
-    delay_write = (delay_write + 1u) & DELAY_MASK;
 
     for (u32 s = 0; s < 2; ++s) {
         /* Q15 returns times Q15 levels, to Q31; the delay's send has 6 dB of headroom to restore. */
@@ -718,9 +827,34 @@ static void mix_frame(s32 *frame)
     frame[1] = sat32((s64)frame[3] - mix[1]);
 }
 
+/* The hooks run only while they can be heard: a compressor or drive on, a
+ * send open or under CV, or the reverb or delay still sounding. Code and
+ * data the renderer evicts each frame make even idle passes costly. */
+static void hooks_foreground(void)
+{
+    const struct mix_settings *m = mix_now();
+    u32 channel = 0;
+    for (u32 c = 0; c < MIX_CHANNELS; ++c) {
+        channel |= m->comp[c].ratio | m->comp[c].drive | m->reverb_send[c] | m->delay_send[c];
+        for (u32 n = 0; n < MIX_SEND_ROUTES; ++n) channel |= (u32)(m->send_route[c][n].amount != 0) | (u32)send_now[c][n];
+    }
+    channel |= m->master.ratio | key_channels;  /* the mix compressor's sidechain keys; key notes */
+    u32 mix = channel | m->master.drive | !reverb_idle | !delay_idle;
+    if (mix && !patch_mix_fx_hook) { dirty = 1; MEMORY_BARRIER(); }
+    void (*channel_hook)(s32 *) = channel ? channel_frame : 0, (*mix_hook)(s32 *) = mix ? mix_frame : 0;
+    if (patch_channel_fx_hook != channel_hook) patch_channel_fx_hook = channel_hook;
+    if (patch_mix_fx_hook != mix_hook) patch_mix_fx_hook = mix_hook;
+    /* A compressor that no longer runs reduces nothing. */
+    if (!channel) for (u32 c = 0; c < MIX_CHANNELS; ++c) state[c].gr = 0;
+    if (!key_channels) memset(key_level, KEY_FADE_FRAMES, sizeof(key_level));
+    if (!mix) state[MIX_CHANNELS].gr = 0;
+}
+
 void mix_fx_init(void)
 {
     static const struct mix_comp_set comp_default = {0, 20, 4, 3, 0, 0, MIX_PERCENT_MAX, MIX_KEY_SELF};
+    memset(reverb_ram, 0, sizeof(reverb_ram));
+    memset(delay_ram, 0, sizeof(delay_ram));
     mix_defaults.format = MIX_FORMAT;
     for (u32 c = 0; c < MIX_CHANNELS; ++c) mix_defaults.comp[c] = comp_default;
     mix_defaults.master = comp_default;
@@ -744,6 +878,5 @@ void mix_fx_init(void)
     reverb_level_q15 = reverb_level_target; delay_level_q15 = delay_level_target; feedback_q15 = feedback_target;
     delay_q8[0] = delay_q8[1] = delay_target_q8;
     MEMORY_BARRIER();
-    patch_channel_fx_hook = channel_frame;
-    patch_mix_fx_hook = mix_frame;
+    hooks_foreground();
 }

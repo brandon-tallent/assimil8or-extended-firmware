@@ -6,6 +6,61 @@ and under **Utilities > About this Module**.
 
 ## Unreleased
 
+## 1.3.0 — 2026-12-08
+
+### Added
+
+- The Utilities page shows the processor load at the top right, with a
+  green, yellow or red square. In red the panel can respond slowly and the
+  audio can drop out.
+- Poly: a channel set to Poly plays several of its zones at once from
+  MIDI. A note for a zone the channel is not playing starts one of eight
+  extra voices shared by all channels; the same zone again restarts its
+  voice, and with all eight sounding a new note takes the oldest after a
+  short fade. A stereo zone takes two. Each extra voice has its zone's
+  filter and EQ, as the channel's own voice does. The channel's
+  compressor, pan, sends and output act on all its voices. Extra voices
+  have no Phase Mod, Aliasing, Bits, AM, crossfade groups, grains,
+  Ping-Pong or Reverse CV. Time Lock applies to them as to the channel's
+  own voice. Editors set it with Set ID 61 and read it at the end of
+  Preset summary.
+- Ping-Pong loops: the Loop button steps Off, On, Gated and Ping-Pong, and
+  a Ping-Pong loop plays back and forth between its start and end. Set ID
+  59.
+- Reverse by CV: the Reverse field takes a CV input after Off and On; the
+  channel plays backward while it is above 1.5 V and turns round as it
+  crosses. Set ID 60.
+- The Poly page: on the Zones page, press Zones again for Poly, Off or On
+  for the channel. A quick double press of Zones still turns zone sync on
+  and off.
+
+### Presets
+
+- Ping-Pong and Reverse CV are saved in the `MixFX16` line. 1.2.2 keeps
+  it and writes it back but plays the channel without them; Rossum's
+  software drops it.
+- Poly is saved in the `MixFX15` line. 1.2.2 keeps it and writes it back
+  but plays the channel without it; Rossum's software drops it.
+
+### Changed
+
+- Editors browse large folders faster: each WAV's length, rate and
+  channels are read once when the folder opens, not each time an entry is
+  listed.
+- Choosing or previewing a file in a large folder reads less of the card.
+- MIDI notes play as soon as they arrive. They used to wait for the next
+  millisecond tick, so notes from a steady clock wandered by up to 1 ms.
+
+### Fixed
+
+- High Contrast: the selected item of a menu, such as Cancel or Load
+  Folder after choosing a folder, looked the same as the others. Text on
+  a highlight now shows black on white.
+- Time Lock: the first hit of a note on a different zone could play the
+  next hit early, as though the pitch were lowered, when the channel had
+  last played a zone with no hits. Each hit now follows the zone and pitch
+  the channel plays.
+
 ## 1.2.2 — 2026-10-31
 
 ### Added

@@ -334,6 +334,13 @@ u32 mix_set(u32 channel, u32 id, s32 value, u8 *out, u32 *count)
 {
     const struct field *f = 0;
     if (id == MIX_SET_STATUS) return status(out, count);
+    if (id == MIX_SET_BYPASS) {
+        if (channel >= MIX_CHANNELS) return BAD_RANGE;
+        mix_bypass = (u8)(value ? mix_bypass | (1u << channel) : mix_bypass & ~(1u << channel));
+        put_u32(out, value != 0);
+        *count = 4;
+        return OK;
+    }
     if (id >= MIX_SET_IDS) return BAD_RANGE;
     if (id < MIX_SET_REVERB_SEND) {
         if (channel > MIX_CHANNELS) return BAD_RANGE;

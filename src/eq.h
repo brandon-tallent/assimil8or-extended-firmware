@@ -196,6 +196,15 @@ enum { FILTER_VECTOR_MASK, FILTER_VECTOR_SECTION_1, FILTER_VECTOR_SECTION_2 = 5,
 /* A group's flags, one word each: a lane's cutoff moves with its CV. */
 enum { FILTER_FLAG_DYNAMIC };
 void filter_lane(const struct filter_value *value, s32 out[FILTER_VECTORS]);
+/* The voice pool's filter (ext/voices.c): a lane's vectors for a zone's
+ * setting as `channel`'s routes move it now, the Stereo/Right side's when
+ * `right`; the setting in effect in `rendered`. A lane runs four at a time
+ * through filter.S's group, laid out as the channels' banks. */
+void filter_pool_lane(const struct filter_value *base, u32 channel, u32 right, struct filter_value *rendered,
+                      s32 row[FILTER_VECTORS]);
+void patch_filter_lanes4(s32 *samples, s32 (*published)[4], s32 (*current)[4], s32 (*state)[4]);
+#define FILTER_CURRENT_VECTORS 21u /* filter.S: the coefficients and tap mixes, LP1's weight, the four bases */
+#define FILTER_STATE_VECTORS   6u  /* the sections' states, the wet level, LP1 */
 void filter_curve(const struct filter_value *value, u32 points, u8 *out, s32 top, s32 bottom, s32 db_top, s32 db_bottom);
 /* The setting as channel's routes move it now, cutoff included, for the
  * page's graph; the renderer moves the cutoff itself each block. */

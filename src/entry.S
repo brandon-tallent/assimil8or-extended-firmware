@@ -28,7 +28,14 @@ cpu_cycles_enable:
     bx lr
 
 /* C hooks use integer registers only. Stock renderer also preserves r12 and
- * all NEON registers; retain that stronger contract at this IRQ call site. */
+ * all NEON registers; retain that stronger contract at this IRQ call site.
+ *
+ * The call site is the EDMA completion handler, which keeps the shadow
+ * region's address in r8. After the render the stock path reads the pending
+ * register three times to learn that nothing else completed. One read here
+ * serves: with nothing pending the handler returns at once, and with a
+ * display or storage completion pending the stock path runs as before. */
+.equ EDMA_SHADOW_PENDING_LOW, 0x068           @ IPR
 .global patch_render
 patch_render:
     push {r4, r5, r12, lr}
@@ -40,7 +47,52 @@ patch_render:
     mov r0, r4
     mov r1, r5
     bl patch_render_stats
-    pop {r4, r5, r12, pc}
+    pop {r4, r5, r12, lr}
+    ldr r3, [r8, #EDMA_SHADOW_PENDING_LOW]
+    cmp r3, #0
+    bxne lr
+    b edma_region0_irq_return
+
+/* The stock panel task estimates free sample memory over all 1,000 sample
+ * objects, and looks for samples outside the folder, on every 1 ms tick to
+ * decide whether to collect imported samples. Replaces the clock test in
+ * front of that block: the block runs once in PRESSURE_INTERVAL_TICKS.
+ * r0:r1 hold the tick count; r2 and r12 are dead on both paths. */
+.equ PRESSURE_INTERVAL_TICKS, 64
+.global patch_pressure_gate
+patch_pressure_gate:
+    orrs r2, r0, r1
+    beq panel_service_prepare_navigation_listeners
+    movw r2, #:lower16:patch_pressure_next
+    movt r2, #:upper16:patch_pressure_next
+    ldr r12, [r2]
+    subs r12, r0, r12
+    bmi panel_service_prepare_navigation_listeners
+    add r12, r0, #PRESSURE_INTERVAL_TICKS
+    str r12, [r2]
+    b panel_service_estimate_sample_buffer_budget
+
+/* Replaces the first of the handler's two reads of GPIO1 DATAIN, one for
+ * each encoder phase: both phases come from one read. r3 holds the port. */
+.equ GPIO_DATAIN, 0x138
+.equ AFTER_ENCODER_READS, 0x48                @ from edma_region0_drain_pending: past both reads
+.global patch_encoder_read
+patch_encoder_read:
+    ldr r1, [r3, #GPIO_DATAIN]
+    mov r2, r1
+    b edma_region0_drain_pending + AFTER_ENCODER_READS
+
+/* Replaces the first instruction of the DMTIMER3 dispatch (the screen's
+ * task): a tick display_tick_allowed refuses returns at once. */
+.global patch_dmtimer3_entry
+patch_dmtimer3_entry:
+    push {r0-r3, r12, lr}
+    bl display_tick_allowed
+    cmp r0, #0
+    pop {r0-r3, r12, lr}
+    bxeq lr
+    push {r4-r11, lr}
+    b dmtimer3_task_exec_dispatch + 4
 
 /* Only the taken branch after a complete foreground pass is redirected.
  * The held/spinning path does not feed the watchdog. Preserve flags and
@@ -318,11 +370,14 @@ trampoline_end:
 .global envelope_knob_hook, envelope_entry_stock, envelope_render_stock
 .global pitch_knob_hook, pitch_entry_stock, pitch_render_stock
 .global mix_entry_stock, mix_render_stock
+.global zones_knob_hook, zones_entry_stock, zones_render_stock
 .equ ZONE_EDITOR_PLAYBACK_PARAMETER_SELECTOR, 0xfc
 KNOB_HOOK eq_knob_hook, zone_editor_bit_parameter_set_normalized, ldr r3, [r0, #ZONE_EDITOR_BIT_PARAMETER_SELECTOR]
 KNOB_HOOK phase_knob_hook, zone_editor_phase_modulation_parameter_set_normalized, ldr r2, [r0, #ZONE_EDITOR_PHASE_MODULATION_PARAMETER_SELECTOR]
 KNOB_HOOK envelope_knob_hook, zone_editor_playback_parameter_set_normalized, ldr r1, [r0, #ZONE_EDITOR_PLAYBACK_PARAMETER_SELECTOR]
 KNOB_HOOK pitch_knob_hook, zone_editor_pitch_parameter_set_normalized, push {r3-r11, lr}
+.equ EDITOR_SELECTOR_SCREEN_STATE, 0x54
+KNOB_HOOK zones_knob_hook, zone_editor_zones_parameter_set_normalized, ldr r2, [r0, #EDITOR_SELECTOR_SCREEN_STATE]
 .equ EDITOR_SELECTOR_PAGE_STATE, 0x58
  phase_entry_stock:
     ldr r3, [r0, #EDITOR_SELECTOR_PAGE_STATE]
@@ -348,6 +403,12 @@ KNOB_HOOK pitch_knob_hook, zone_editor_pitch_parameter_set_normalized, push {r3-
  mix_render_stock:
     push {r4-r11, lr}
     b ui_render_channel_pan_mix_page + 4
+ zones_entry_stock:
+    push {r3-r5, lr}
+    b zone_editor_zones_page_rebuild + 4
+ zones_render_stock:
+    push {r4-r11, lr}
+    b ui_render_zone_editor_zones_page + 4
  eq_channel_select_hook:
     push {r4, lr}
     bl eq_channel_select_stock

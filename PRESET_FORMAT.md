@@ -44,8 +44,8 @@ Units:
   Pulses: the CV clock's pulses a beat, 0 for 4. Absent numbers are 0, and
   input −4.
 
-Mix effect bytes (signed values as 0–255, two's complement). All zero, or
-no `MixFX` lines, means the defaults.
+Mix effect and playback direction bytes (signed values as 0–255, two's
+complement). All zero, or no `MixFX` lines, means the defaults.
 
 | Bytes | Settings |
 | --- | --- |
@@ -58,6 +58,8 @@ no `MixFX` lines, means the defaults.
 | 101–132 | channel 1–8 send CV: source amount for reverb, then delay |
 | 133–152 | CV source amount for decay, damp, reverb level, time, feedback, low cut, high cut, delay level, chorus rate, chorus depth |
 | 153–160 | channel 1–8 send point: 0 Post (after level and mute), 1 Pre |
+| 232–239 | channel 1–8 Poly: 1 On |
+| 240–255 | channel 1–8 playback direction, 2 bytes each: flags (2 Ping-Pong), Reverse CV source + 4 (0 Off) |
 
 - Ratio: 0 Off, 1 1.5:1, 2 2:1, 3 3:1, 4 4:1, 5 6:1, 6 10:1, 7 20:1,
   8 Limit. Threshold: dB below full scale, 0–40. Attack: 0.05, 0.1, 0.2,

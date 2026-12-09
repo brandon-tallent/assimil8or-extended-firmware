@@ -22,6 +22,9 @@
 #define DRIVE_BYTES           2u
 #define COPY_CHUNKS_PER_PASS  16u
 #define CATALOG_ENTRIES       2048u /* the stock browser's own limit */
+#define SECTOR_CACHE_TAG_BYTES 8u   /* sector_cache.c: u32 sector, u32 drive + 1 a slot, from SECTOR_CACHE_BASE */
+
+extern u32 caching; /* sector_cache.c: one-sector reads are kept while set */
 
 /* The browsed folder under the card root, without slashes at its ends
  * (empty: the root); unused until a requester leaves the active folder. */
@@ -157,20 +160,26 @@ u32 browse_source(const u8 *name, u32 bytes, char *prefix, char *path)
 /* The browsed folder's entries: its folders, then its WAV files, each by
  * name with digit runs in number order; hidden and dot names and names too
  * long for a zone are left out. Read from the card when a folder is opened
- * and when the listing is asked for another folder's. */
+ * and when the listing is asked for another folder's, with each WAV's
+ * length, rate and channels, so a listing reads no card. */
 struct scan { u32 dir[DIR_BYTES / 4], info[FILINFO_BYTES / 4]; char long_name[LONG_NAME_BYTES]; };
 
 static struct {
     char folder[BROWSE_PREFIX_BYTES]; /* whose entries these are; empty when none */
+    char held[BROWSE_PREFIX_BYTES];   /* whose WAV details are held, kept when the folder changes */
     u32 count;
     u16 order[CATALOG_ENTRIES];
-    u8 is_folder[CATALOG_ENTRIES];
     char name[CATALOG_ENTRIES][ZONE_NAME_BYTES];
+    u8 channels[CATALOG_ENTRIES]; /* FOLDER_ENTRY_IS_FOLDER, else 0 for a WAV that cannot be read */
+    u16 size_low[CATALOG_ENTRIES]; /* the file size's low bits: a WAV whose name and these match keeps its details */
+    u32 frames[CATALOG_ENTRIES], rate[CATALOG_ENTRIES];
 } catalog;
+
+static int is_folder(u32 entry) { return catalog.channels[entry] == FOLDER_ENTRY_IS_FOLDER; }
 
 static int compare(u32 a, u32 b)
 {
-    if (catalog.is_folder[a] != catalog.is_folder[b]) return catalog.is_folder[a] ? -1 : 1;
+    if (is_folder(a) != is_folder(b)) return is_folder(a) ? -1 : 1;
     const u8 *x = (const u8 *)catalog.name[a], *y = (const u8 *)catalog.name[b];
     while (*x && *y) {
         if (*x >= '0' && *x <= '9' && *y >= '0' && *y <= '9') {
@@ -187,12 +196,44 @@ static int compare(u32 a, u32 b)
     return *x ? 1 : *y ? -1 : 0;
 }
 
+/* The folder-load sector cache around card work that opens files by name:
+ * each open scans the folder's directory, which the cache then serves. It
+ * starts empty, so it holds nothing a write made stale while it was off. */
+void card_cache_begin(void)
+{
+    memset((void *)SECTOR_CACHE_BASE, 0, SECTOR_CACHE_SLOTS * SECTOR_CACHE_TAG_BYTES);
+    caching = 1;
+}
+
+void card_cache_end(void) { caching = 0; }
+
+/* Each WAV's details, read once a folder is scanned. */
+static void details_read(const char *folder, u32 length)
+{
+    char path[SAMPLE_PATH_BYTES];
+    card_cache_begin();
+    for (u32 entry = 0; entry < catalog.count; ++entry) {
+        if (is_folder(entry) || catalog.channels[entry]) continue;
+        struct wav_info wav;
+        u32 bytes = strlen(catalog.name[entry]);
+        catalog.frames[entry] = catalog.rate[entry] = 0;
+        if (length + 1 + bytes >= SAMPLE_PATH_BYTES) continue;
+        memcpy(path, folder, length);
+        join(path, length, (const u8 *)catalog.name[entry], bytes);
+        if (!wav_info_at(path, &wav)) continue;
+        catalog.frames[entry] = wav.frames; catalog.rate[entry] = wav.rate; catalog.channels[entry] = wav.channels;
+    }
+    card_cache_end();
+}
+
 static int catalog_read(void)
 {
     struct scan s;
     char folder[BROWSE_PREFIX_BYTES + 1];
     u32 length = browse_prefix(folder);
-    catalog.folder[0] = 0; catalog.count = 0;
+    /* The same folder read again keeps the details of entries unchanged in place. */
+    u32 held = !strcmp(folder, catalog.held) ? catalog.count : 0;
+    catalog.folder[0] = 0; catalog.held[0] = 0; catalog.count = 0;
     if (length == DRIVE_BYTES) { folder[length] = '/'; folder[length + 1] = 0; }
     if (resource_directory_open_for_scan(s.dir, folder)) return 0;
     while (catalog.count < CATALOG_ENTRIES) {
@@ -203,16 +244,22 @@ static int catalog_read(void)
         if (resource_directory_read_next_file_info(s.dir, s.info)) return 0;
         const char *short_name = (const char *)s.info + FILINFO_SHORT_NAME;
         if (!short_name[0]) break;
-        u32 attribute = BYTE((u32)s.info + FILINFO_ATTRIBUTE), is_folder = (attribute & ATTRIBUTE_DIRECTORY) != 0;
+        u32 attribute = BYTE((u32)s.info + FILINFO_ATTRIBUTE), is_dir = (attribute & ATTRIBUTE_DIRECTORY) != 0;
         const char *name = s.long_name[0] ? s.long_name : short_name;
         u32 bytes = strlen(name);
         if (attribute & ATTRIBUTE_HIDDEN || name[0] == '.' || bytes >= ZONE_NAME_BYTES ||
-            !(is_folder ? bytes <= BROWSE_NAME_MAX : bytes > 4 && !strncasecmp(name + bytes - 4, ".wav", 4))) continue;
-        memcpy(catalog.name[catalog.count], name, bytes + 1);
-        catalog.is_folder[catalog.count] = (u8)is_folder;
-        catalog.order[catalog.count] = (u16)catalog.count;
+            !(is_dir ? bytes <= BROWSE_NAME_MAX : bytes > 4 && !strncasecmp(name + bytes - 4, ".wav", 4))) continue;
+        u32 entry = catalog.count, size_low = (u16)s.info[FILINFO_SIZE / 4];
+        if (is_dir) { catalog.channels[entry] = FOLDER_ENTRY_IS_FOLDER; catalog.frames[entry] = catalog.rate[entry] = 0; }
+        else if (entry >= held || catalog.size_low[entry] != size_low || is_folder(entry) ||
+                 strcmp(catalog.name[entry], name)) catalog.channels[entry] = 0;
+        catalog.size_low[entry] = (u16)size_low;
+        memcpy(catalog.name[entry], name, bytes + 1);
+        catalog.order[entry] = (u16)entry;
         ++catalog.count;
     }
+    folder[length] = 0;
+    details_read(folder, length);
     /* Shell sort of the order. */
     for (u32 gap = catalog.count / 2; gap; gap /= 2)
         for (u32 i = gap; i < catalog.count; ++i) {
@@ -221,8 +268,8 @@ static int catalog_read(void)
             for (; j >= gap && compare(catalog.order[j - gap], moved) > 0; j -= gap) catalog.order[j] = catalog.order[j - gap];
             catalog.order[j] = moved;
         }
-    folder[length] = 0;
     memcpy(catalog.folder, folder, length + 1);
+    memcpy(catalog.held, folder, length + 1);
     return 1;
 }
 
@@ -245,13 +292,8 @@ u32 folder_list(u32 first, u32 limit, u8 *out, u32 room)
         const char *name = catalog.name[entry];
         u32 bytes = strlen(name);
         if (used + FOLDER_ENTRY_HEADER + bytes > room) break;
-        char path[SAMPLE_PATH_BYTES];
-        struct wav_info wav;
-        memset(&wav, 0, sizeof(wav));
-        if (catalog.is_folder[entry]) wav.channels = FOLDER_ENTRY_IS_FOLDER;
-        else if (!browse_path(path, (const u8 *)name, bytes) || !wav_info_at(path, &wav)) memset(&wav, 0, sizeof(wav));
-        put_u32(out + used, wav.frames); put_u32(out + used + 4, wav.rate);
-        out[used + 8] = wav.channels; out[used + 9] = (u8)bytes;
+        put_u32(out + used, catalog.frames[entry]); put_u32(out + used + 4, catalog.rate[entry]);
+        out[used + 8] = catalog.channels[entry]; out[used + 9] = (u8)bytes;
         memcpy(out + used + FOLDER_ENTRY_HEADER, name, bytes);
         used += FOLDER_ENTRY_HEADER + bytes;
     }
@@ -274,8 +316,10 @@ static void browse_reply(u32 found, u8 *out, u32 *count)
 {
     char prefix[BROWSE_PREFIX_BYTES];
     u32 length = browse_prefix(prefix);
+    /* A folder gone to unread counts no entries until it is listed. */
+    u32 entries = catalog.folder[0] && !strcmp(prefix, catalog.folder) ? catalog.count : 0;
     length = length == DRIVE_BYTES ? 0 : length - DRIVE_BYTES - 1;
-    put_u16(out, catalog.count); put_u16(out + 2, found);
+    put_u16(out, entries); put_u16(out + 2, found);
     out[4] = (u8)((length ? 0 : BROWSE_AT_ROOT) | (browse_is_active() ? BROWSE_AT_ACTIVE : 0));
     memcpy(out + BROWSE_REPLY_HEADER, prefix + DRIVE_BYTES + 1, length);
     *count = BROWSE_REPLY_HEADER + length;
@@ -296,6 +340,23 @@ static u32 folder_find(const u8 *p, u32 bytes, u8 *out, u32 *count)
     return OK;
 }
 
+/* Go to a folder by its path from the card's root, folders joined by '/',
+ * without reading it: a load by name from it needs only that file, and a
+ * listing reads the folder when asked. A missing folder fails the load. */
+static u32 folder_go(const u8 *path, u32 bytes, u8 *out, u32 *count)
+{
+    if (!bytes || bytes >= BROWSE_PATH_BYTES) return BAD_RANGE;
+    for (u32 at = 0, start = 0; at <= bytes; ++at)
+        if (at == bytes || path[at] == '/') {
+            if (!name_valid(path + start, at - start)) return BAD_RANGE;
+            start = at + 1;
+        }
+    memcpy(browse, path, bytes); browse[bytes] = 0;
+    browse_away = 1;
+    browse_reply(BROWSE_NOT_FOUND, out, count);
+    return OK;
+}
+
 /* Open a folder to browse: u8 operation, then a name: the folder to enter,
  * or an entry to find where the browser arrives. Replies with the folder's
  * entry count, the found entry's index (the folder left, after Up), flags
@@ -304,6 +365,7 @@ static u32 folder_find(const u8 *p, u32 bytes, u8 *out, u32 *count)
 u32 folder_browse(const u8 *p, u32 bytes, u8 *out, u32 *count)
 {
     if (p[0] == BROWSE_FIND) return folder_find(p + 1, bytes - 1, out, count);
+    if (p[0] == BROWSE_GO) return folder_go(p + 1, bytes - 1, out, count);
     char before[BROWSE_PATH_BYTES], path[ACTIVE_FOLDER_BYTES], find[ZONE_NAME_BYTES];
     u32 was_away = browse_away, n = bytes - 1;
     if (n >= ZONE_NAME_BYTES) return BAD_RANGE;
