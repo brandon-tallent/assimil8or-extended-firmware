@@ -8,11 +8,16 @@ An unofficial firmware extension for the Rossum Electro-Music Assimil8or:
 * Time Lock: change a drum loop's pitch without changing its timing. The tempo source is set per channel: the loop's own tempo, a percentage of it, MIDI clock or a CV clock. Channels 2–8 can use channel 1's setting.
 * Compressors: one on every channel and one on the mix outputs, with drive, makeup gain, parallel mix and a sidechain from another channel or the Sample input.
 * Reverb and delay sends on the mix outputs: reverb, gated reverb and chorus algorithms modeled on the Roland DEP-5, and a ping-pong delay synced to MIDI clock or a channel's Time Lock tempo, with low and high cut on every repeat. Sends and effect settings take CV.
+* Poly: a channel plays several of its zones at once from MIDI, on eight extra voices shared by all channels, each with its zone's filter, EQ and Time Lock.
+* Ping-Pong loops: a fourth Loop Mode plays the loop back and forth.
+* Reverse by CV: any CV input turns a channel's playback backward and forward again while it plays.
 * Resample: record a channel's own output straight into one of its zones.
-* Presets keep the EQ, filter, grain, Time Lock, compressor and effect settings, in files Rossum's software still loads.
+* A processor load readout on the Utilities page, and a High Contrast display mode.
+* MIDI notes play the moment they arrive, without the stock 1 ms timing grid.
+* Presets keep the EQ, filter, grain, Time Lock, Poly, Ping-Pong, Reverse CV, compressor and effect settings, in files Rossum's software still loads.
 * MIDI remote control (with a Locutus): read and edit presets, browse the card, audition and assign samples, drive the panel and read the display. The protocol is documented so anyone can write an editor.
 
-All original features remain. The new pages sit behind a second press of the Mutate, Pitch, Envelope, Phase Mod and Pan/Mix buttons, and Rossum's software can be loaded again at any time.
+All original features remain. The new pages sit behind a second press of the Mutate, Pitch, Envelope, Phase Mod, Pan/Mix and Zones buttons, and Rossum's software can be loaded again at any time.
 
 See the [New Features Guide](https://brandon-tallent.github.io/assimil8or-extended-firmware/manual.html) for how everything works.
 
@@ -37,7 +42,7 @@ To go back, load Rossum's own `app` with **Utilities > Load Software**.
 
 The patcher shows the version at the top of the page. On the module, go to
 **Utilities > About this Module**: the line under `SW Rev` reads
-`Tallent Edition Rev v1.2.0`. A version ending in `-dev` is a build between
+`Tallent Edition Rev v1.3.0`. A version ending in `-dev` is a build between
 releases.
 
 [CHANGELOG.md](CHANGELOG.md) lists the changes in each release.
